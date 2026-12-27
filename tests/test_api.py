@@ -1,0 +1,66 @@
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from firewall.api import create_app
+from firewall.store import Store
+
+HEADERS = {"X-Quaywall-Token": "good"}
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(tmp_path / "log.db")
+
+
+@pytest.fixture
+def client(store):
+    return TestClient(create_app(store, "good"), base_url="http://127.0.0.1")
+
+
+def waiting(store, seconds=30):
+    return store.add(session="s", tool="send_data", args={"body": "<script>alert(1)</script>"},
+                     decision="ASK", status="WAITING", reason="r", rules=["x"], severity="medium",
+                     sources=[], risk=0, expires=time.time() + seconds)
+
+
+def test_token_is_required(client, store):
+    event = waiting(store)
+    for headers in ({}, {"X-Quaywall-Token": "bad"}):
+        assert client.get("/api/events", headers=headers).status_code == 401
+        assert client.post(f"/api/events/{event}/answer", json={"answer": "APPROVED"},
+                           headers=headers).status_code == 401
+    assert store.status(event) == "WAITING"
+
+
+def test_other_host_names_are_refused(client):
+    assert client.get("/api/events", headers={**HEADERS, "Host": "evil.test"}).status_code == 400
+
+
+def test_answer_works_only_once(client, store):
+    url = f"/api/events/{waiting(store)}/answer"
+    assert client.post(url, json={"answer": "ALLOWED"}, headers=HEADERS).status_code == 422
+    assert client.post(url, json={"answer": "DENIED"}, headers=HEADERS).status_code == 200
+    assert client.post(url, json={"answer": "APPROVED"}, headers=HEADERS).status_code == 409
+    assert client.get("/api/events", headers=HEADERS).json()[0]["status"] == "DENIED"
+
+
+def test_expired_request_cannot_be_approved(client, store):
+    event = waiting(store, seconds=-1)
+    response = client.post(f"/api/events/{event}/answer", json={"answer": "APPROVED"}, headers=HEADERS)
+    assert response.status_code == 409
+    assert client.get("/api/events", headers=HEADERS).json()[0]["status"] == "EXPIRED"
+
+
+def test_untrusted_text_is_json_and_page_has_a_content_policy(client, store):
+    waiting(store)
+    response = client.get("/api/events", headers=HEADERS)
+    assert response.headers["content-type"] == "application/json"
+    assert "default-src 'self'" in response.headers["content-security-policy"]
+
+
+def test_dashboard_never_renders_raw_html():
+    from firewall.api import DASHBOARD
+    source = (DASHBOARD.parent / "src" / "App.jsx").read_text(encoding="utf-8")
+    assert "dangerouslySetInnerHTML=" not in source and "innerHTML =" not in source and "href=" not in source

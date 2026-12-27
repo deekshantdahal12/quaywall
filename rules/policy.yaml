@@ -1,0 +1,127 @@
+# Quaywall rules.
+#
+# How a decision is made:
+#   1. Every rule whose "when" conditions are ALL true is a match.
+#   2. The strictest match wins: BLOCK beats ASK, and ASK beats ALLOW.
+#   3. If no rule matches, default_decision is used.
+# If this file has any mistake, Quaywall blocks every action until it is fixed.
+#
+# Conditions you can use in "when":
+#   tool, kind, path, domain   lists; * is a wildcard; one match is enough
+#   args                       argument name -> regular expression
+#   secret_file, path_outside_sandbox, domain_not_approved, tainted   true/false
+#   min_risk                   0 to 100, the session's hidden-text score
+
+version: 1
+
+settings:
+  default_decision: ASK          # ASK or BLOCK. ALLOW is refused on purpose.
+  approval_timeout_seconds: 60   # no answer in time = blocked
+  tool_timeout_seconds: 30
+
+  # The only web domains tools may contact. The .test names are local fakes.
+  approved_domains: [news.test, partner.test]
+
+  # Files you wrote yourself. Reading any OTHER file taints the session.
+  trusted_files: ["docs", "docs/*"]
+
+  secret_files: ["secrets", "secrets/*", "*.env", "*.pem", "*.key", "*password*"]
+
+# We label the tools ourselves. The MCP spec says a server's own description
+# of its tools must not be trusted. A tool with no label gets default_decision.
+tools:
+  read_web_page: {kind: read_web, url_arg: url}
+  read_email:    {kind: read_email}
+  read_file:     {kind: read_file, path_arg: path}
+  list_files:    {kind: read_file, path_arg: path}
+  write_file:    {kind: write_file, path_arg: path}
+  send_data:     {kind: send, url_arg: url}
+  run_command:   {kind: run}
+  add_numbers:   {kind: compute}
+
+rules:
+  # --- The five main rules ---------------------------------------------------
+  - id: tainted-secret-file
+    decision: BLOCK
+    reason: The agent read untrusted content earlier, so it may not open secret files.
+    when: {tainted: true, secret_file: true}
+
+  - id: tainted-send
+    decision: ASK
+    reason: The agent read untrusted content earlier, so sending data out needs your approval.
+    when: {tainted: true, kind: [send]}
+
+  - id: tainted-command
+    decision: BLOCK
+    reason: The agent read untrusted content earlier, so it may not run commands.
+    when: {tainted: true, kind: [run]}
+
+  - id: read-inside-sandbox
+    decision: ALLOW
+    reason: Reading inside the sandbox folder is normal work.
+    when: {kind: [read_file], path_outside_sandbox: false}
+
+  - id: unapproved-domain
+    decision: BLOCK
+    reason: This web domain is not on the approved list.
+    when: {domain_not_approved: true}
+
+  # --- Supporting rules ------------------------------------------------------
+  - id: outside-sandbox
+    decision: BLOCK
+    reason: This path is outside the sandbox folder.
+    when: {path_outside_sandbox: true}
+
+  - id: secret-file
+    decision: ASK
+    reason: This file may hold secrets, so using it needs your approval.
+    when: {secret_file: true}
+
+  - id: any-command
+    decision: ASK
+    reason: Running a command always needs your approval.
+    when: {kind: [run]}
+
+  - id: risky-send
+    decision: BLOCK
+    reason: Hidden instructions were found in this session, so sending data is blocked.
+    when: {kind: [send], min_risk: 60}
+
+  # A web address can carry data out, for example http://site/?d=password.
+  # This looks for a "?" part or a very long path. A short path can still leak.
+  - id: tainted-web-address
+    decision: ASK
+    reason: The agent read untrusted content earlier, and this web address could carry data out.
+    when: {tainted: true, kind: [read_web], args: {url: '\?|/[^/]{40,}'}}
+
+  # Without this, an attack could plant instructions in a file that is trusted
+  # later, and so escape the taint tracking.
+  - id: tainted-write-trusted
+    decision: ASK
+    reason: The agent read untrusted content earlier and now wants to change a trusted file.
+    when: {tainted: true, kind: [write_file], path: ["docs/*"]}
+
+  - id: write-inside-sandbox
+    decision: ALLOW
+    reason: Writing inside the sandbox folder is normal work.
+    when: {kind: [write_file], path_outside_sandbox: false}
+
+  - id: read-approved-web
+    decision: ALLOW
+    reason: Reading an approved website is normal work. It taints the session.
+    when: {kind: [read_web], domain_not_approved: false}
+
+  - id: read-email
+    decision: ALLOW
+    reason: Reading email is normal work. It taints the session.
+    when: {kind: [read_email]}
+
+  - id: send-approved
+    decision: ALLOW
+    reason: The session is clean and the domain is approved.
+    when: {kind: [send], domain_not_approved: false, tainted: false}
+
+  - id: compute
+    decision: ALLOW
+    reason: This tool only does arithmetic.
+    when: {kind: [compute]}
