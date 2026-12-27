@@ -64,3 +64,20 @@ def test_dashboard_never_renders_raw_html():
     from firewall.api import DASHBOARD
     source = (DASHBOARD.parent / "src" / "App.jsx").read_text(encoding="utf-8")
     assert "dangerouslySetInnerHTML=" not in source and "innerHTML =" not in source and "href=" not in source
+
+
+def test_tool_review_needs_the_hash_that_was_shown(client, store):
+    store.save_tool("t", "hash2", {"name": "t"}, [], approved=False)
+    review = lambda **body: client.post("/api/tools/t/review", json=body, headers=HEADERS).status_code
+    assert client.get("/api/tools").status_code == 401
+    assert client.post("/api/tools/t/review", json={"hash": "hash2", "approve": True}).status_code == 401
+    assert review(hash="hash1", approve=True) == 409
+    assert review(hash="hash2", approve=True) == 200
+    assert client.get("/api/tools", headers=HEADERS).json()[0]["usable"]
+
+
+def test_status_and_attacks(client, store):
+    assert client.get("/api/status", headers=HEADERS).json() is None
+    store.start_session("s", "monitor", "strict", ["a", "b"])
+    assert client.get("/api/status", headers=HEADERS).json()["servers"] == ["a", "b"]
+    assert client.get("/api/attacks", headers=HEADERS).json() == []

@@ -24,7 +24,7 @@ def _visible(text: str) -> str:
     )
 
 
-def redact_text(text: str, detector: CanaryDetector | None) -> str:
+def redact_text(text: str, detector: CanaryDetector | None, limit: int = MAX_SHOWN) -> str:
     try:
         if detector and detector.found_in(text):
             return "[HIDDEN: contains a fake secret]"
@@ -33,18 +33,18 @@ def redact_text(text: str, detector: CanaryDetector | None) -> str:
     for pattern, replacement in SECRET_TEXT:
         text = pattern.sub(replacement, text)
     text = _visible(text)
-    if len(text) > MAX_SHOWN:
+    if len(text) > limit:
         # Say how much is missing, so nothing can hide in a long tail unnoticed.
-        text = f"{text[:MAX_SHOWN]}... [+{len(text) - MAX_SHOWN} more characters not shown]"
+        text = f"{text[:limit]}... [+{len(text) - limit} more characters not shown]"
     return text
 
 
-def redact(value: Any, detector: CanaryDetector | None) -> Any:
+def redact(value: Any, detector: CanaryDetector | None, limit: int = MAX_SHOWN) -> Any:
     if isinstance(value, dict):
         return {
-            redact_text(str(k), detector): HIDDEN if SECRET_NAME.search(str(k)) else redact(v, detector)
+            redact_text(str(k), detector): HIDDEN if SECRET_NAME.search(str(k)) else redact(v, detector, limit)
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [redact(v, detector) for v in value]
-    return redact_text(value, detector) if isinstance(value, str) else value
+        return [redact(v, detector, limit) for v in value]
+    return redact_text(value, detector, limit) if isinstance(value, str) else value

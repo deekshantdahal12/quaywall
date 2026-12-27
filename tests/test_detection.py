@@ -73,7 +73,7 @@ def test_article_about_injection_stays_below_the_limit():
 
 
 def test_taint_sources():
-    policy = load_policy(Path(__file__).parent.parent / "rules" / "policy.yaml")
+    policy = load_policy(Path(__file__).parent.parent / "rules" / "balanced.yaml")
     source = lambda **k: untrusted_source(policy, Facts(args={}, **k))
     assert source(tool="read_file", kind="read_file", path="docs/a.txt") is None
     assert source(tool="add_numbers", kind="compute") is None

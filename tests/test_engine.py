@@ -10,7 +10,7 @@ from firewall.engine import Blocked, Firewall
 from firewall.redact import redact
 from firewall.store import Store
 
-RULES = Path(__file__).parent.parent / "rules" / "policy.yaml"
+RULES = Path(__file__).parent.parent / "rules" / "balanced.yaml"
 CANARY = "q7RtZp2LkX9vBn4MsW8cHd3F"
 
 

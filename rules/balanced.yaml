@@ -1,4 +1,4 @@
-# Quaywall rules.
+# Quaywall rules: BALANCED. The default. See strict.yaml and developer.yaml for the others.
 #
 # How a decision is made:
 #   1. Every rule whose "when" conditions are ALL true is a match.
@@ -15,6 +15,12 @@
 version: 1
 
 settings:
+  # enforce = block and ask. monitor = only write to the log, NOTHING is stopped.
+  mode: enforce
+  # trust  = accept a tool the first time it is seen, unless its text looks poisoned
+  # review = you must approve every new tool on the dashboard first
+  # In both cases, a tool that changes later is blocked until you review it.
+  new_tools: trust
   default_decision: ASK          # ASK or BLOCK. ALLOW is refused on purpose.
   approval_timeout_seconds: 60   # no answer in time = blocked
   tool_timeout_seconds: 30
@@ -29,6 +35,7 @@ settings:
 
 # We label the tools ourselves. The MCP spec says a server's own description
 # of its tools must not be trusted. A tool with no label gets default_decision.
+# With several servers, write the server name first, for example files__read_file.
 tools:
   read_web_page: {kind: read_web, url_arg: url}
   read_email:    {kind: read_email}

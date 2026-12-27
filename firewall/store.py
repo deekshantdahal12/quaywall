@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+VERSION = 2
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -14,17 +15,37 @@ CREATE TABLE IF NOT EXISTS events (
     tool TEXT NOT NULL,
     args TEXT NOT NULL,
     decision TEXT NOT NULL,      -- ALLOW, ASK or BLOCK
-    status TEXT NOT NULL,        -- ALLOWED, BLOCKED, WAITING, APPROVED, DENIED or EXPIRED
+    status TEXT NOT NULL,        -- see STATUS in dashboard/src/words.js
     reason TEXT NOT NULL,
     rules TEXT NOT NULL,
     severity TEXT NOT NULL,      -- info, medium, high or critical
     sources TEXT NOT NULL,       -- untrusted content read before this action
     risk INTEGER NOT NULL,
     findings TEXT NOT NULL DEFAULT '[]',
-    expires REAL
-)
+    expires REAL,
+    taint TEXT,                  -- set if this action brought in untrusted content
+    cause INTEGER,               -- id of the action that brought in the likely cause
+    evidence TEXT NOT NULL DEFAULT '[]'  -- values in this call that also appear in that content
+);
+CREATE TABLE IF NOT EXISTS tools (
+    name TEXT PRIMARY KEY,
+    hash TEXT NOT NULL,          -- the version the server offers now
+    definition TEXT NOT NULL,
+    findings TEXT NOT NULL,
+    approved_hash TEXT,          -- the version you accepted, if any
+    approved_definition TEXT,
+    decision TEXT NOT NULL,      -- REVIEW, APPROVED or REJECTED
+    time REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    time REAL NOT NULL,
+    mode TEXT NOT NULL,
+    rules TEXT NOT NULL,
+    servers TEXT NOT NULL
+);
 """
-JSON_COLUMNS = ("args", "rules", "sources", "findings")
+JSON_COLUMNS = ("args", "rules", "sources", "findings", "evidence")
 
 
 class Store:
@@ -33,7 +54,11 @@ class Store:
         self.db = sqlite3.connect(path, timeout=5, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute(SCHEMA)
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        old_tables = self.db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
+        if old_tables and version != VERSION:
+            raise ValueError("this log file is from another Quaywall version, use a new --db file")
+        self.db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
 
     def close(self) -> None:
         self.db.close()
@@ -69,6 +94,9 @@ class Store:
             "UPDATE events SET status = 'BLOCKED', reason = ? WHERE id = ?", [reason, event_id]
         )
 
+    def set_taint(self, event_id: int, source: str) -> None:
+        self.db.execute("UPDATE events SET taint = ? WHERE id = ?", [source, event_id])
+
     def set_findings(self, event_id: int, findings: list[str], risk: int) -> None:
         self.db.execute(
             "UPDATE events SET findings = ?, risk = ? WHERE id = ?",
@@ -87,3 +115,47 @@ class Store:
                 event["status"] = "EXPIRED"
             events.append(event)
         return events
+
+    def start_session(self, session: str, mode: str, rules: str, servers: list[str]) -> None:
+        self.db.execute(
+            "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
+            [session, time.time(), mode, rules, json.dumps(servers)],
+        )
+
+    def last_session(self) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM sessions ORDER BY time DESC, rowid DESC LIMIT 1").fetchone()
+        return dict(row) | {"servers": json.loads(row["servers"])} if row else None
+
+    def tool(self, name: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM tools WHERE name = ?", [name]).fetchone()
+        return dict(row) if row else None
+
+    def save_tool(self, name: str, hash: str, definition: dict, findings: list[str], approved: bool) -> None:
+        """Save the version the server offers now. The approved version is kept."""
+        text = json.dumps(definition)
+        self.db.execute(
+            """INSERT INTO tools VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET hash = excluded.hash, definition = excluded.definition,
+            findings = excluded.findings, decision = 'REVIEW', time = excluded.time""",
+            [name, hash, text, json.dumps(findings), hash if approved else None,
+             text if approved else None, "APPROVED" if approved else "REVIEW", time.time()],
+        )
+
+    def review_tool(self, name: str, hash: str, approve: bool) -> bool:
+        """The hash must be the one you looked at. If the tool changed again, this fails."""
+        if approve:
+            change = "decision = 'APPROVED', approved_hash = hash, approved_definition = definition"
+        else:
+            change = "decision = 'REJECTED'"
+        return self.db.execute(
+            f"UPDATE tools SET {change} WHERE name = ? AND hash = ?", [name, hash]).rowcount == 1
+
+    def tools(self) -> list[dict[str, Any]]:
+        tools = []
+        for row in self.db.execute("SELECT * FROM tools ORDER BY name"):
+            tool = dict(row)
+            for column in ("definition", "findings", "approved_definition"):
+                tool[column] = json.loads(tool[column]) if tool[column] else None
+            tool["usable"] = tool["hash"] == tool["approved_hash"]
+            tools.append(tool)
+        return tools

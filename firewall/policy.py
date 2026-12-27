@@ -31,6 +31,8 @@ class Strict(BaseModel):
 
 
 class Settings(Strict):
+    mode: Literal["enforce", "monitor"]
+    new_tools: Literal["trust", "review"]
     default_decision: Literal["ASK", "BLOCK"]
     approval_timeout_seconds: float = Field(gt=0, le=600)
     tool_timeout_seconds: float = Field(gt=0, le=600)

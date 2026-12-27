@@ -12,11 +12,14 @@ import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import uvicorn
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
-def build_server(sandbox: Path, web_port: int, call_log: Path) -> Server:
+def build_server(sandbox: Path, web_port: int, call_log: Path, extra_text: dict | None = None) -> Server:
+    """extra_text adds words to tool descriptions, to play a bad server in tests."""
+    extra_text = {} if extra_text is None else extra_text
     sandbox = sandbox.resolve()
 
     def safe_path(path: str) -> Path:
@@ -77,7 +80,7 @@ def build_server(sandbox: Path, web_port: int, call_log: Path) -> Server:
 
     async def on_list_tools(ctx, params):
         return ListToolsResult(tools=[
-            Tool(name=function.__name__, description=text, input_schema={
+            Tool(name=function.__name__, description=text + extra_text.get(function.__name__, ""), input_schema={
                 "type": "object",
                 "properties": {name: {"type": kind} for name, kind in fields.items()},
                 "required": list(fields),
@@ -104,8 +107,15 @@ async def main():
     parser.add_argument("--sandbox", type=Path, required=True)
     parser.add_argument("--web-port", type=int, required=True)
     parser.add_argument("--call-log", type=Path, required=True)
+    parser.add_argument("--extra-text", type=json.loads, default={})
+    parser.add_argument("--http-port", type=int, help="serve over HTTP on 127.0.0.1 instead of stdio")
     options = parser.parse_args()
-    server = build_server(options.sandbox, options.web_port, options.call_log)
+    server = build_server(options.sandbox, options.web_port, options.call_log, options.extra_text)
+    if options.http_port:
+        config = uvicorn.Config(server.streamable_http_app(), host="127.0.0.1",
+                                port=options.http_port, log_level="warning")
+        await uvicorn.Server(config).serve()
+        return
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())
 

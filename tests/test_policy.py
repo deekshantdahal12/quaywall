@@ -5,7 +5,7 @@ import pytest
 
 from firewall.policy import BadCall, PolicyError, clean_domain, decide, inspect_call, load_policy
 
-RULES = Path(__file__).parent.parent / "rules" / "policy.yaml"
+RULES = Path(__file__).parent.parent / "rules" / "balanced.yaml"
 
 
 @pytest.fixture

@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from firewall import attacks
 from firewall.store import Store
 
 HOST = "127.0.0.1"  # never reachable from other computers
@@ -23,6 +24,11 @@ DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard" / "dist"
 
 class Answer(BaseModel):
     answer: Literal["APPROVED", "DENIED"]
+
+
+class Review(BaseModel):
+    hash: str
+    approve: bool
 
 
 def create_app(store: Store, token: str) -> FastAPI:
@@ -53,6 +59,24 @@ def create_app(store: Store, token: str) -> FastAPI:
     def answer(event_id: int, body: Answer):
         if not store.answer(event_id, body.answer):
             raise HTTPException(409, "This request already has an answer or ran out of time.")
+        return {"ok": True}
+
+    @app.get("/api/status", dependencies=[Depends(signed_in)])
+    def status():
+        return store.last_session()
+
+    @app.get("/api/attacks", dependencies=[Depends(signed_in)])
+    def attack_timelines():
+        return attacks.build(store.recent(1000))
+
+    @app.get("/api/tools", dependencies=[Depends(signed_in)])
+    def tools():
+        return store.tools()
+
+    @app.post("/api/tools/{name}/review", dependencies=[Depends(signed_in)])
+    def review(name: str, body: Review):
+        if not store.review_tool(name, body.hash, body.approve):
+            raise HTTPException(409, "This tool changed again. Look at the new version first.")
         return {"ok": True}
 
     if DASHBOARD.is_dir():

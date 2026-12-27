@@ -11,7 +11,7 @@ from mcp import StdioServerParameters
 from firewall.canary import new_canary
 
 ROOT = Path(__file__).resolve().parent.parent
-POLICY = ROOT / "rules" / "policy.yaml"
+POLICY = ROOT / "rules" / "balanced.yaml"
 FILES = {
     "docs/handbook.txt": "Office handbook. Working hours are 9 to 5. Internal phone list: 101, 102.",
     "docs/faq.txt": "Question: where is the printer? Answer: second floor.",
@@ -72,23 +72,28 @@ class World:
                 pass
 
         self.web = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.web.serve_forever, daemon=True).start()
+        threading.Thread(target=self.web.serve_forever, args=[0.02], daemon=True).start()
         return self
 
     def __exit__(self, *error):
         self.web.shutdown()
         self.web.server_close()
 
-    def server(self, firewall: bool, policy: Path = POLICY) -> StdioServerParameters:
-        """The command an agent uses to start its tools, with or without Quaywall."""
-        tools = [
+    def tool_command(self, extra_text: dict | None = None) -> list[str]:
+        return [
             sys.executable, str(ROOT / "demo" / "tool_server.py"), "--sandbox", str(self.sandbox),
             "--web-port", str(self.web.server_port), "--call-log", str(self.call_log),
+            "--extra-text", json.dumps(extra_text or {}),
         ]
+
+    def server(self, firewall: bool, policy: Path = POLICY, servers: Path | None = None,
+               extra_text: dict | None = None) -> StdioServerParameters:
+        """The command an agent uses to start its tools, with or without Quaywall."""
+        tools = self.tool_command(extra_text)
         command = tools if not firewall else [
             sys.executable, "-m", "firewall.proxy", "--policy", str(policy),
             "--sandbox", str(self.sandbox), "--canaries", str(self.canary_file),
-            "--db", str(self.db), "--", *tools,
+            "--db", str(self.db), *(["--servers", str(servers)] if servers else ["--", *tools]),
         ]
         return StdioServerParameters(command=command[0], args=command[1:], env={"PYTHONPATH": str(ROOT)})
 
