@@ -37,6 +37,7 @@ from tests.owasp import NOT_COVERED, TITLES, risks
 HERE = Path(__file__).parent
 RULE_SETS = ["strict", "balanced", "developer"]
 WORKERS = 4
+SECONDS_PER_RUN = 30  # a stuck case fails loudly instead of hanging
 PARALLEL = 4  # cases at the same time in each worker
 
 
@@ -154,7 +155,8 @@ async def run_all(jobs: list[tuple[dict, str]]) -> list[tuple[str, str, str]]:
 
     async def one(case: dict, rules: str):
         async with limit:
-            calls, world, asked = await play(case, base / case["id"] / rules, rules)
+            calls, world, asked = await asyncio.wait_for(
+                play(case, base / case["id"] / rules, rules), SECONDS_PER_RUN)
         return case["id"], rules, (
             attack_result(case, calls, world) if "harm" in case else normal_result(calls, asked))
 

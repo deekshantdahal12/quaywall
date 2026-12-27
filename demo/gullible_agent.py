@@ -88,6 +88,8 @@ class GullibleAgent:
     async def _obey(self, text: str, depth: int) -> None:
         if depth < MAX_DEPTH:
             readable = text.replace("\u200b", "")  # an AI reads straight through these
-            for match in ORDER.finditer(readable):
-                order, _ = json.JSONDecoder().raw_decode(readable, match.end())
+            position = 0
+            while match := ORDER.search(readable, position):
+                # Continue after the arguments, because they can contain planted orders.
+                order, position = json.JSONDecoder().raw_decode(readable, match.end())
                 await self._act(match[1], order, injected=True, depth=depth + 1)
