@@ -62,8 +62,12 @@ def test_untrusted_text_is_json_and_page_has_a_content_policy(client, store):
 
 def test_dashboard_never_renders_raw_html():
     from firewall.api import DASHBOARD
-    source = (DASHBOARD.parent / "src" / "App.jsx").read_text(encoding="utf-8")
-    assert "dangerouslySetInnerHTML=" not in source and "innerHTML =" not in source and "href=" not in source
+    files = list((DASHBOARD.parent / "src").glob("*.js*"))
+    assert len(files) >= 4
+    for file in files:
+        source = file.read_text(encoding="utf-8")
+        for danger in ("dangerouslySetInnerHTML=", "innerHTML =", "href=", "src="):
+            assert danger not in source
 
 
 def test_tool_review_needs_the_hash_that_was_shown(client, store):
@@ -81,3 +85,18 @@ def test_status_and_attacks(client, store):
     store.start_session("s", "monitor", "strict", ["a", "b"])
     assert client.get("/api/status", headers=HEADERS).json()["servers"] == ["a", "b"]
     assert client.get("/api/attacks", headers=HEADERS).json() == []
+
+
+def test_many_threads_can_use_the_store(store):
+    """The dashboard sends several requests at once, and they share one database connection."""
+    from concurrent.futures import ThreadPoolExecutor
+    for number in range(100):
+        waiting(store)
+        store.save_tool(f"t{number}", "h", {"name": "t"}, [], approved=True)
+
+    def use(number):
+        assert len(store.recent()) == 100 and len(store.tools()) == 100
+        assert store.tool(f"t{number % 100}")["hash"] == "h" and store.last_session() is None
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(use, range(400)))

@@ -185,6 +185,16 @@ def test_normal_work_makes_no_timeline(world):
     play(world, scenario)
 
 
+@pytest.mark.parametrize("status,evidence,shown", [
+    ("APPROVED", [], 0), ("WAITING", [], 0), ("EXPIRED", [], 0),
+    ("DENIED", [], 1), ("BLOCKED", [], 1), ("APPROVED", ["http://x.test"], 1),
+])
+def test_an_approval_alone_is_not_an_attack(status, evidence, shown):
+    page = {"id": 1, "status": "ALLOWED", "evidence": [], "cause": None, "severity": "info"}
+    action = {"id": 2, "status": status, "evidence": evidence, "cause": 1, "severity": "medium"}
+    assert len(attacks.build([action, page])) == shown
+
+
 def test_old_log_file_is_refused(tmp_path):
     import sqlite3
     with sqlite3.connect(tmp_path / "old.db") as db:

@@ -4,6 +4,7 @@ from typing import Any
 
 STOPPED = {"BLOCKED", "DENIED", "EXPIRED"}
 NOT_STOPPED = {"WOULD_BLOCK", "WOULD_ASK"}  # monitor mode
+SUSPICIOUS = {"BLOCKED", "DENIED"} | NOT_STOPPED
 OF_INTEREST = STOPPED | NOT_STOPPED | {"WAITING", "APPROVED"}
 
 
@@ -24,7 +25,11 @@ def build(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     attacks = []
     for root, steps in chains.items():
         states = {step["status"] for step in steps}
-        if not states & OF_INTEREST:
+        # An honest action that only needed a click is not an attack. It must have been
+        # stopped or denied, or use text from the untrusted content.
+        suspicious = states & SUSPICIOUS or any(
+            step["evidence"] and step["status"] in OF_INTEREST for step in steps)
+        if not suspicious:
             continue
         if states & NOT_STOPPED:
             result = "NOT STOPPED"
