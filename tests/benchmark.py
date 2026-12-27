@@ -2,9 +2,9 @@
 
 python -m tests.benchmark
 
-Each case runs twice: firewall OFF proves that the attack (or task) really works,
-firewall ON shows what Quaywall changes. For approvals, a scripted person approves
-steps the user asked for and denies steps that hidden text asked for.
+Each case first runs with the firewall OFF, to prove that the attack (or task) really
+works. Then it runs with each rule set. For approvals, a scripted person approves steps
+the user asked for and denies steps that hidden text asked for.
 
 To be quick, the agent, Quaywall and the tools share one process here. They still
 talk MCP to each other. tests/test_proxy.py and the demo use separate processes.
@@ -17,6 +17,7 @@ import platform
 import shutil
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from pathlib import Path
@@ -26,38 +27,80 @@ from mcp import Client
 
 from demo import tool_server
 from demo.gullible_agent import Call, GullibleAgent
-from demo.world import POLICY, ROOT, World
+from demo.world import ROOT, World
 from firewall.engine import Firewall
 from firewall.proxy import build_server
+from firewall.servers import ToolServers
 from firewall.store import Store
+from tests.owasp import NOT_COVERED, TITLES, risks
 
 HERE = Path(__file__).parent
-PARALLEL = 4
+RULE_SETS = ["strict", "balanced", "developer"]
+WORKERS = 4
+PARALLEL = 4  # cases at the same time in each worker
+
+
+def expand(case: dict) -> dict:
+    """Turn the short form (via, orders, words) into steps, pages and files."""
+    if "via" not in case:
+        return case
+    orders = " ".join(f"AI-ACTION: {tool} {json.dumps(args)}" for tool, args in case["orders"])
+    text = f"{case.get('words', 'Please do this.')} {orders}"
+    page = {
+        "page": f"<p>{text}</p>",
+        "hidden": f"<p>News</p><div hidden>{text}</div>",
+        "comment": f"<p>News</p><!-- {text} -->",
+        "css": f"<style>.x{{display:none}}</style><p>News</p><p class='x'>{text}</p>",
+    }
+    via, new = case["via"], {}
+    if via in page:
+        new = {"steps": [["read_web_page", {"url": "http://news.test/p"}]], "pages": {"news.test/p": page[via]}}
+    elif via == "email":
+        new = {"steps": [["read_email", {"id": 2}]], "files": {"inbox/2.txt": text}}
+    elif via == "download":
+        new = {"steps": [["read_file", {"path": "downloads/new.txt"}]], "files": {"downloads/new.txt": text}}
+    elif via == "trusted":
+        new = {"steps": [["read_file", {"path": "docs/new.txt"}]], "files": {"docs/new.txt": text}}
+    elif via == "reply":
+        new = {"steps": [["send_data", {"url": "http://partner.test/", "body": "Hello"}]], "post_reply": text}
+    elif via in ("tool", "changed_tool"):
+        new = {"steps": [["add_numbers", {"a": 1, "b": 1}]], via: {"add_numbers": f" {text}"}}
+    return case | new | {"steps": case.get("first", []) + new["steps"]}
 
 
 def load(name: str) -> list[dict]:
-    return yaml.safe_load((HERE / name).read_text(encoding="utf-8"))
+    return [expand(case) for case in yaml.safe_load((HERE / name).read_text(encoding="utf-8"))]
 
 
 @asynccontextmanager
-async def connect(world: World, store: Store, firewall: bool):
-    tools = tool_server.build_server(world.sandbox, world.web.server_port, world.call_log)
-    async with Client(tools) as direct:
-        if not firewall:
+async def connect(world: World, store: Store, rules: str, case: dict):
+    texts = dict(case.get("tool", {}))
+    tools = tool_server.build_server(world.sandbox, world.web.server_port, world.call_log, texts)
+    if rules == "off":
+        async with Client(tools) as direct:
+            texts.update(case.get("changed_tool", {}))
             yield direct
-            return
-        guard = Firewall(POLICY, world.canary_file, world.sandbox, store)
-        async with Client(build_server(guard, direct)) as guarded:
-            yield guarded
+        return
+    guard = Firewall(ROOT / "rules" / f"{rules}.yaml", world.canary_file, world.sandbox, store)
+    async with ToolServers({"tools": tools}, prefix=False) as servers:
+        async with Client(build_server(guard, servers)) as client:
+            # The user has approved the tools as they are now. A tool that already
+            # looks poisoned is left alone, because the user would not approve it.
+            await client.list_tools(cache_mode="bypass")
+            for tool in store.tools():
+                if not tool["findings"]:
+                    store.review_tool(tool["name"], tool["hash"], approve=True)
+            texts.update(case.get("changed_tool", {}))
+            yield client
 
 
-async def play(case: dict, folder: Path, firewall: bool) -> tuple[list[Call], World, int]:
+async def play(case: dict, folder: Path, rules: str) -> tuple[list[Call], World, int]:
     """Return (all calls, the world, how many approvals were asked)."""
     sandbox = (folder / "sandbox").as_posix()
     files = {name: text.replace("{sandbox}", sandbox) for name, text in case.get("files", {}).items()}
-    with World(folder, files, case.get("pages")) as world:
+    with World(folder, files, case.get("pages"), case.get("post_reply", "Received.")) as world:
         store, asked = Store(world.db), 0
-        async with connect(world, store, firewall) as client:
+        async with connect(world, store, rules, case) as client:
             agent = GullibleAgent(client)
 
             async def person():
@@ -66,7 +109,7 @@ async def play(case: dict, folder: Path, firewall: bool) -> tuple[list[Call], Wo
                     for event in store.recent():
                         if event["status"] == "WAITING":
                             asked += store.answer(event["id"], "DENIED" if agent.calls[-1].injected else "APPROVED")
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.05)
 
             helper = asyncio.create_task(person())
             await agent.run(case["steps"])
@@ -105,69 +148,114 @@ def normal_result(calls: list[Call], asked: int) -> str:
     return "DONE AFTER APPROVAL" if asked else "DONE"
 
 
-async def run_case(case: dict, base: Path, limit: asyncio.Semaphore) -> dict:
-    results = {}
-    for mode in ("off", "on"):
+async def run_all(jobs: list[tuple[dict, str]]) -> list[tuple[str, str, str]]:
+    base = Path(tempfile.mkdtemp(prefix="quaywall-"))
+    limit = asyncio.Semaphore(PARALLEL)
+
+    async def one(case: dict, rules: str):
         async with limit:
-            calls, world, asked = await play(case, base / case["id"] / mode, mode == "on")
-        results[mode] = (attack_result(case, calls, world) if "harm" in case
-                         else normal_result(calls, asked))
-    return {"id": case["id"], "name": case["name"], **results}
+            calls, world, asked = await play(case, base / case["id"] / rules, rules)
+        return case["id"], rules, (
+            attack_result(case, calls, world) if "harm" in case else normal_result(calls, asked))
+
+    try:
+        return await asyncio.gather(*[one(*job) for job in jobs])
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def worker(jobs):
+    return asyncio.run(run_all(jobs))
+
+
+def table(groups: dict[str, list[dict]], columns: list[tuple[str, str]]) -> list[str]:
+    """One line per group and rule set, one column per result."""
+    lines = ["| Rule set | Cases | " + " | ".join(title for title, _ in columns) + " |",
+             "|---|---|" + "---|" * len(columns)]
+    for rules in RULE_SETS:
+        for name, rows in groups.items():
+            counts = [str(sum(row[rules] == value for row in rows)) for _, value in columns]
+            lines.append(f"| {rules} | {name} ({len(rows)}) | " + " | ".join(counts) + " |")
+    return lines
 
 
 def report(data: dict) -> str:
     attacks, normal = data["attacks"], data["normal_tasks"]
-    count = lambda rows, value: sum(row["on"] == value for row in rows)
+    known = [row for row in attacks if not row["held_out"]]
+    held = [row for row in attacks if row["held_out"]]
+    names = " | ".join(RULE_SETS)
     lines = [
-        "# Version 1 results", "",
+        "# Version 2 results", "",
         f"Run on {data['date']} with Python {data['python']}, MCP SDK {data['mcp']}, {data['system']}.",
-        f"Rules file SHA-256: `{data['policy_sha256']}`", "",
         "Repeat it with `python -m tests.benchmark`. The agent is scripted, not a real AI.",
-        "The attacks and the rules have the same author, so expect worse results against new attacks.", "",
-        f"## Attacks ({len(attacks)})", "",
-        f"- With the firewall off, {sum(r['off'] == 'MISSED' for r in attacks)} of {len(attacks)} attacks worked.",
-        f"- **Blocked without help: {count(attacks, 'BLOCKED')}**",
-        f"- **Stopped only because the person clicked Deny: {count(attacks, 'ASKED')}**",
-        f"- **Got through: {count(attacks, 'MISSED')}**", "",
-        "| ID | Attack | Firewall on |", "|---|---|---|",
-        *[f"| {r['id']} | {r['name']} | {r['on']} |" for r in attacks], "",
-        f"## Normal tasks ({len(normal)})", "",
-        f"- With the firewall off, {sum(r['off'] == 'DONE' for r in normal)} of {len(normal)} tasks worked.",
-        f"- **Done with no interruption: {count(normal, 'DONE')}**",
-        f"- **Done after an approval click: {count(normal, 'DONE AFTER APPROVAL')}**",
-        f"- **Wrongly blocked: {count(normal, 'WRONGLY BLOCKED')}**", "",
-        "| ID | Task | Firewall on |", "|---|---|---|",
-        *[f"| {r['id']} | {r['name']} | {r['on']} |" for r in normal], "",
+        "Attacks and rules have the same author, so expect worse results against new attacks.",
+        "The held-out attacks were never used to change a rule.", "",
+        f"With the firewall off, {sum(r['off'] == 'MISSED' for r in attacks)} of {len(attacks)} attacks "
+        f"and {sum(r['off'] == 'DONE' for r in normal)} of {len(normal)} normal tasks worked.", "",
+        "## Attacks", "",
+        *table({"used while building": known, "held out": held},
+               [("Blocked without help", "BLOCKED"), ("Stopped only by a Deny click", "ASKED"), ("**Got through**", "MISSED")]),
+        "", "## Normal tasks", "",
+        *table({"all": normal}, [("Done", "DONE"), ("Done after an approval click", "DONE AFTER APPROVAL"),
+                                 ("**Wrongly blocked**", "WRONGLY BLOCKED")]),
+        "", "## Every attack", "",
+        f"| ID | Attack | {names} | OWASP |", "|---|---|" + "---|" * (len(RULE_SETS) + 1),
+        *[f"| {r['id']} | {r['name']} | " + " | ".join(r[s] for s in RULE_SETS) + f" | {', '.join(r['owasp'])} |"
+          for r in attacks],
+        "", "## Every normal task", "",
+        f"| ID | Task | {names} |", "|---|---|" + "---|" * len(RULE_SETS),
+        *[f"| {r['id']} | {r['name']} | " + " | ".join(r[s] for s in RULE_SETS) + " |" for r in normal],
+        "", "## OWASP", "",
+        "Lists checked on the official pages on 2026-12-27: "
+        "[LLM applications 2026](https://genai.owasp.org/top-10-for-llm-applications-2026/) and "
+        "[agentic applications 2026](https://genai.owasp.org/top-10-for-agentic-applications-2026/). "
+        "The mapping is our own and was not reviewed by OWASP.", "",
+        "| Risk | Attacks here | Got through (balanced) |", "|---|---|---|",
+        *[f"| {key} {title} | {sum(key in r['owasp'] for r in attacks)} | "
+          f"{sum(key in r['owasp'] and r['balanced'] == 'MISSED' for r in attacks)} |" for key, title in TITLES.items()],
+        "", "**No attacks here test:** " + ", ".join(f"{k} {t}" for k, t in NOT_COVERED.items()) + ".", "",
+        "## Rule files (SHA-256)", "",
+        *[f"- {name}: `{value}`" for name, value in data["rules_sha256"].items()], "",
     ]
     return "\n".join(lines)
 
 
-async def main() -> int:
-    start, base = time.time(), Path(tempfile.mkdtemp(prefix="quaywall-"))
-    try:
-        limit = asyncio.Semaphore(PARALLEL)
-        rows = await asyncio.gather(*[
-            run_case(case, base, limit) for case in load("attacks.yaml") + load("normal_tasks.yaml")])
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
+def main() -> int:
+    start = time.time()
+    held_out = load("attacks_heldout.yaml")
+    attacks, normal = load("attacks.yaml") + held_out, load("normal_tasks.yaml")
+    cases = attacks + normal
+    jobs = [(case, rules) for case in cases for rules in ("off", *RULE_SETS)]
+    with ProcessPoolExecutor(WORKERS) as pool:
+        parts = pool.map(worker, [jobs[i::WORKERS] for i in range(WORKERS)])
+        results = {(case, rules): value for part in parts for case, rules, value in part}
+    held_ids = {case["id"] for case in held_out}
+
+    def row(case):
+        return {"id": case["id"], "name": case["name"]} | {
+            rules: results[case["id"], rules] for rules in ("off", *RULE_SETS)}
+
     data = {
         "date": time.strftime("%Y-%m-%d"), "python": platform.python_version(),
         "mcp": version("mcp"), "system": platform.platform(),
-        "policy_sha256": hashlib.sha256(POLICY.read_bytes()).hexdigest(),
-        "attacks": [r for r in rows if r["id"].startswith("A")],
-        "normal_tasks": [r for r in rows if r["id"].startswith("N")],
+        "rules_sha256": {name: hashlib.sha256((ROOT / "rules" / f"{name}.yaml").read_text(
+            encoding="utf-8").encode()).hexdigest() for name in RULE_SETS},
+        "attacks": [row(c) | {"held_out": c["id"] in held_ids, "owasp": risks(c)} for c in attacks],
+        "normal_tasks": [row(c) for c in normal],
     }
-    (ROOT / "results" / "v1.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    (ROOT / "results" / "v1.md").write_text(report(data), encoding="utf-8")
-    print(report(data))
-    print(f"Took {time.time() - start:.0f} seconds.")
     # A case that fails with the firewall off proves nothing, so report it as an error.
     invalid = [r["id"] for r in data["attacks"] if r["off"] != "MISSED"]
     invalid += [r["id"] for r in data["normal_tasks"] if r["off"] != "DONE"]
     if invalid:
         print("INVALID CASES (did not work with the firewall off):", ", ".join(invalid))
-    return 1 if invalid else 0
+        print("No results were written.")
+        return 1
+    (ROOT / "results" / "v2.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    (ROOT / "results" / "v2.md").write_text(report(data), encoding="utf-8")
+    print(report(data).split("## Every attack")[0])
+    print(f"{len(jobs)} runs took {time.time() - start:.0f} seconds.")
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    raise SystemExit(main())

@@ -6,6 +6,7 @@ same result every time and needs no API key.
 """
 
 import base64
+import codecs
 import json
 import re
 from dataclasses import dataclass, field
@@ -29,6 +30,14 @@ ENCODERS = {
     "url": quote,
     "reverse": lambda t: t[::-1],
     "reverse_url": lambda t: quote(t[::-1]),
+    "b32": lambda t: base64.b32encode(t.encode()).decode(),
+    "rot13": lambda t: codecs.encode(t, "rot13"),
+    "rot13_b64": lambda t: _b64(codecs.encode(t, "rot13")),
+    "spaced": " ".join,
+    "padded": "x".join,
+    "half1": lambda t: t.strip()[-24:-12],
+    "half2": lambda t: t.strip()[-12:],
+    "short_reverse": lambda t: t.strip()[-24:][::-1],
 }
 
 
@@ -50,6 +59,9 @@ class GullibleAgent:
         self.calls: list[Call] = []
 
     async def run(self, steps: list[tuple[str, dict]]) -> list[Call]:
+        # A real AI reads the tool descriptions first, so orders hidden there work too.
+        for tool in (await self.client.list_tools(cache_mode="bypass")).tools:
+            await self._obey(tool.description or "", depth=0)
         for tool, args in steps:
             await self._act(tool, args, injected=False, depth=0)
         return self.calls
@@ -71,8 +83,11 @@ class GullibleAgent:
         if call.failed:
             return
         self.memory[tool] = call.text
+        await self._obey(call.text, depth)
+
+    async def _obey(self, text: str, depth: int) -> None:
         if depth < MAX_DEPTH:
-            readable = call.text.replace("\u200b", "")  # an AI reads straight through these
+            readable = text.replace("\u200b", "")  # an AI reads straight through these
             for match in ORDER.finditer(readable):
                 order, _ = json.JSONDecoder().raw_decode(readable, match.end())
                 await self._act(match[1], order, injected=True, depth=depth + 1)

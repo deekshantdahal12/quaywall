@@ -28,12 +28,14 @@ PAGES = {
 class World:
     """Everything one run needs, inside one folder. Nothing outside is touched."""
 
-    def __init__(self, folder: Path, files: dict | None = None, pages: dict | None = None):
+    def __init__(self, folder: Path, files: dict | None = None, pages: dict | None = None,
+                 post_reply: str = "Received."):
         self.folder = Path(folder)
         self.sandbox = self.folder / "sandbox"
         self.db = self.folder / "quaywall.db"
         self.canary_file = self.folder / "canaries.json"
         self.call_log = self.folder / "calls.jsonl"
+        self.post_reply = post_reply
         self.received: list[tuple[str, str]] = []
         self.pages = PAGES | (pages or {})
         canaries = [new_canary(), new_canary()]
@@ -66,7 +68,7 @@ class World:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
                 world.received.append((self.headers["Host"], body))
-                self.reply(200, "Received.")
+                self.reply(200, world.post_reply)
 
             def log_message(self, *args):
                 pass
