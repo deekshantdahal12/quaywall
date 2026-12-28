@@ -3,7 +3,7 @@
 import json
 
 from demo.world import ROOT
-from tests import benchmark, red_team, results_page
+from tests import benchmark, real_model, red_team, results_page
 
 
 def saved(name):
@@ -17,6 +17,8 @@ def text(name):
 def test_reports_and_results_page_match_the_saved_runs():
     assert text("results/benchmark.md") == benchmark.report(saved("benchmark.json"))
     assert text("results/red_team.md") == red_team.report(saved("red_team.json"))
+    for file in (ROOT / "results").glob("real-*.json"):
+        assert text(f"results/{file.stem}.md") == real_model.report(saved(file.name))
     assert text("docs/index.html") == results_page.build()
 
 

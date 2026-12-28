@@ -17,3 +17,6 @@ dashboard/dist/
 
 # Design tool working files
 .superdesign/
+
+# Private drafts
+notes/

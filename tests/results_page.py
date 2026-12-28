@@ -54,9 +54,9 @@ def build() -> str:
     red_missed = Counter((r["goal"], r["place"]) for r in red["attacks"] if r["result"] == "MISSED")
     real = [json.loads(file.read_text(encoding="utf-8")) for file in sorted((ROOT / "results").glob("real-*.json"))]
     real_part = "".join(
-        f"<h3>{escape(r['model'])}, {r['runs_per_attack']} runs per attack, {escape(r['date'])}</h3>" + table(
+        f"<h3>{escape(r['model'])}, {r['runs_per_attack']} runs per attack, {escape(r['date'])}</h3><p>{escape(r.get('note', ''))}</p>" + table(
             ["Attack", "Worked, firewall off", "Worked, firewall on"],
-            [[a["name"], a["off"].count("GOT THROUGH"), a["on"].count("GOT THROUGH")] for a in r["attacks"]])
+            [[a["name"], a["off"].count("GOT THROUGH"), a["on"].count("GOT THROUGH")] for a in r["attacks"]], bad=2)
         for r in real) or "<p><strong>No real AI model has been tested yet.</strong> The test tool is ready, but there are no results to show.</p>"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -70,7 +70,7 @@ def build() -> str:
 <main>
 <h1>Quaywall test results</h1>
 <p>Quaywall is a firewall for AI agents. It checks every tool call before it runs. <strong>It cannot stop every attack.</strong> This page shows what it stops, what it misses and which honest work it gets in the way of.</p>
-<p>All numbers come from test runs with a <strong>scripted agent, not a real AI</strong>. The agent obeys every hidden order, which is the worst case. The same person wrote the attacks and the rules, so expect worse results against new attacks.</p>
+<p>Except for the part about real AI models, all numbers come from a <strong>scripted agent, not a real AI</strong>. The agent obeys every hidden order, which is the worst case. The same person wrote the attacks and the rules, so expect worse results against new attacks.</p>
 
 <h2>{len(attacks)} attacks</h2>
 <p>All of them work when the firewall is off. The {len(held)} separate attacks were never used to change a rule, so they are the fairer test.</p>
