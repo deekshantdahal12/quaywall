@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, loadAll } from "./api.js";
-import { Approval, EventDetail, Panel, Row, Tag, Timeline, ToolReview } from "./parts.jsx";
-import { clock, RESULT } from "./words.js";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, loadAll, saveReport, signIn, signOut } from "./api.js";
+import {
+  AlertWork, Approval, EventDetail, Panel, Row, SearchBox, SignIn, Tag, Timeline, ToolReview,
+} from "./parts.jsx";
+import { ALERT, can, clock, RESULT } from "./words.js";
 
-const EMPTY = { status: null, events: [], attacks: [], tools: [] };
+const EMPTY = { me: null, status: null, events: [], attacks: [], tools: [] };
 
 function Tab({ name, count, current, onOpen }) {
   const active = name === current;
@@ -30,33 +32,60 @@ export default function App() {
   const [attackId, setAttackId] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [signedOut, setSignedOut] = useState(false);
+  const [search, setSearch] = useState("");
+  const [logCheck, setLogCheck] = useState(null);
   const [now, setNow] = useState(Date.now() / 1000);
 
+  const latest = useRef(0);
   const refresh = useCallback(async () => {
+    const number = ++latest.current;
     try {
-      setData(await loadAll());
+      const loaded = await loadAll(search);
+      if (number !== latest.current) return; // a newer answer is on its way
+      setData(loaded);
+      setSignedOut(false);
       setError("");
     } catch (problem) {
-      setError(problem.message);
+      if (number !== latest.current) return;
+      if (problem.status === 401 && problem.message === "Sign in") {
+        setSignedOut(true);
+        setData(EMPTY);
+      } else setError(problem.message);
     }
     setNow(Date.now() / 1000);
-  }, []);
+  }, [search]);
 
   useEffect(() => {
+    if (signedOut) return undefined; // signing in refreshes once, and that starts this again
     refresh();
     const timer = setInterval(refresh, 1000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, signedOut]);
 
-  async function send(path, body) {
+  // Reading the whole log is slower, so check it once a minute and not every second.
+  const me = data.me;
+  const checkLog = useCallback(() => api("/log-check").then(setLogCheck).catch(() => setLogCheck(null)), []);
+  useEffect(() => {
+    if (!me?.name) return undefined;
+    checkLog();
+    const timer = setInterval(checkLog, 60000);
+    return () => clearInterval(timer);
+  }, [me?.name, checkLog]);
+
+  async function run(action) {
     setNotice("");
     try {
-      await api(path, body);
+      await action();
+      refresh();
+      return true;
     } catch (problem) {
       setNotice(problem.message);
+      refresh();
+      return false;
     }
-    refresh();
   }
+  const send = (path, body) => run(() => api(path, body));
   const answer = (id, value) => send(`/events/${id}/answer`, { answer: value });
   const review = (tool, approve) =>
     send(`/tools/${encodeURIComponent(tool.name)}/review`, { hash: tool.hash, approve });
@@ -72,9 +101,11 @@ export default function App() {
     : attacks[0];
   const attack = attacks.find((item) => item.id === attackId) ?? attacks[0];
 
+  if (signedOut) return <SignIn error={notice} onSignIn={(name, password) => run(() => signIn(name, password))} />;
+
   const reviews = (list) => (
     <ul className="space-y-3">
-      {list.map((tool) => <ToolReview key={tool.name} tool={tool} onReview={review} />)}
+      {list.map((tool) => <ToolReview key={tool.name} tool={tool} onReview={review} allowed={can(me, "admin")} />)}
     </ul>
   );
 
@@ -84,7 +115,7 @@ export default function App() {
         <h1 className="text-xl font-semibold">Quaywall</h1>
         <nav className="flex gap-5">
           <Tab name="Live" count={waiting.length} current={tab} onOpen={setTab} />
-          <Tab name="Attacks" count={attacks.length} current={tab} onOpen={setTab} />
+          <Tab name="Alerts" count={attacks.filter((item) => item.status === "NEW").length} current={tab} onOpen={setTab} />
           <Tab name="Tools" count={toReview.length} current={tab} onOpen={setTab} />
         </nav>
         {status && (
@@ -94,6 +125,14 @@ export default function App() {
             <Label name="Servers" value={status.servers.join(", ")} />
           </p>
         )}
+        {me && (
+          <p className="flex items-center gap-3 py-2 text-xs text-soft">
+            <span className="break-all"><strong className="text-ink">{me.name}</strong> ({me.role})</span>
+            {me.name !== "owner" && (
+              <button onClick={() => run(signOut)} className="font-semibold text-primary underline">Sign out</button>
+            )}
+          </p>
+        )}
       </header>
 
       {status?.mode === "monitor" && (
@@ -101,7 +140,20 @@ export default function App() {
           Monitor mode: Quaywall only writes a log. Nothing is being stopped.
         </p>
       )}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-panel px-4 py-2">
+        <SearchBox value={search} onChange={setSearch} />
+        {logCheck?.ok && (
+          <p className="text-xs text-soft">Log check passed, {logCheck.entries} entries. No changes by hand were found.</p>
+        )}
+        <button onClick={checkLog} className="text-xs font-semibold text-primary underline">Check the log now</button>
+      </div>
       <div role="alert">
+        {logCheck && !logCheck.ok && (
+          <div className="bg-stop px-4 py-2 text-white">
+            <strong>Someone changed the log. Do not trust what you see here.</strong>
+            <ul>{logCheck.problems.slice(0, 3).map((problem) => <li key={problem} className="break-words">{problem}</li>)}</ul>
+          </div>
+        )}
         {error && (
           <p className="bg-stop-pale px-4 py-2 text-stop">
             Not connected. {error} Actions that need approval will time out and be blocked.
@@ -117,13 +169,15 @@ export default function App() {
               <section className="border-b border-line bg-wait-wash p-4">
                 <h2 className="mb-3 text-base font-semibold">Needs your answer</h2>
                 <ul className="space-y-3">
-                  {waiting.map((item) => <Approval key={item.id} event={item} now={now} onAnswer={answer} />)}
+                  {waiting.map((item) => <Approval key={item.id} event={item} now={now} onAnswer={answer} allowed={can(me, "analyst")} />)}
                 </ul>
               </section>
             )}
             <h2 className="border-b border-line px-4 py-3 text-base font-semibold">Activity</h2>
             {events.length === 0 && (
-              <p className="p-4 text-soft">Nothing yet. Actions appear here when an agent uses a tool.</p>
+              <p className="p-4 text-soft">
+                {search ? "No action matches your search." : "Nothing yet. Actions appear here when an agent uses a tool."}
+              </p>
             )}
             <ul>
               {events.map((item) => (
@@ -140,16 +194,16 @@ export default function App() {
             )}
             {toReview.length > 0 && <Panel title="Tools to review">{reviews(toReview)}</Panel>}
             {!attackOfEvent && !event && toReview.length === 0 && (
-              <p className="text-soft">No possible attacks and no tools to review.</p>
+              <p className="text-soft">No alerts and no tools to review.</p>
             )}
           </div>
         </main>
       )}
 
-      {tab === "Attacks" && (
+      {tab === "Alerts" && (
         <main className="grid min-h-0 flex-1 lg:grid-cols-[2fr_3fr]">
           <ul className="border-line bg-panel lg:overflow-y-auto lg:border-r">
-            {attacks.length === 0 && <li className="p-4 text-soft">No possible attacks so far.</li>}
+            {attacks.length === 0 && <li className="p-4 text-soft">{search ? "No alert matches your search." : "No alerts so far."}</li>}
             {attacks.map((item) => (
               <li key={item.id}>
                 <button
@@ -159,19 +213,30 @@ export default function App() {
                 >
                   <span className="flex flex-wrap items-center gap-2">
                     <Tag word={RESULT[item.result]} />
+                    <Tag word={ALERT[item.status]} />
                     {item.critical && <strong className="rounded bg-stop px-1.5 py-0.5 text-xs text-white">Critical</strong>}
-                    <time className="ml-auto text-xs text-soft tabular-nums">{clock(item.source.time)}</time>
+                    <time className="ml-auto text-xs text-soft tabular-nums">{clock((item.source ?? item.steps[0]).time)}</time>
                   </span>
-                  <span className="mt-1 block font-mono text-xs break-all text-foreign">{item.source.taint}</span>
+                  {item.source && <span className="mt-1 block font-mono text-xs break-all text-foreign">{item.source.taint}</span>}
                   <span className="mt-1 block text-xs text-soft">
-                    Then: {item.steps.map((step) => step.tool).join(", ")}
+                    {item.source ? "Then: " : "Action: "}{item.steps.map((step) => step.tool).join(", ")}
                   </span>
                 </button>
               </li>
             ))}
           </ul>
           <div className="p-4 lg:overflow-y-auto lg:p-6">
-            {attack && <Panel title="Possible attack"><Timeline attack={attack} /></Panel>}
+            {attack && (
+              <Panel title={`Alert ${attack.id}`}>
+                <AlertWork
+                  key={attack.id} alert={attack} allowed={can(me, "analyst")}
+                  onStatus={(value) => send(`/attacks/${attack.id}/status`, { status: value })}
+                  onNote={(text) => send(`/attacks/${attack.id}/notes`, { text })}
+                  onExport={() => run(() => saveReport(attack.id))}
+                />
+                <Timeline attack={attack} />
+              </Panel>
+            )}
           </div>
         </main>
       )}

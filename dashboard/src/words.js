@@ -22,4 +22,16 @@ export const RESULT = {
   "NOT STOPPED": ["Not stopped", WAIT],
 };
 
+// What the analyst decided about an alert.
+export const ALERT = {
+  NEW: ["New", WAIT],
+  INVESTIGATING: ["Investigating", "bg-raised text-primary"],
+  CONFIRMED: ["Confirmed attack", STOP],
+  FALSE_ALARM: ["False alarm", OK],
+};
+
+const ROLES = ["viewer", "analyst", "admin"];
+// Only hides buttons. The server checks the role again for every request.
+export const can = (me, role) => ROLES.indexOf(me?.role) >= ROLES.indexOf(role);
+
 export const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour12: false });

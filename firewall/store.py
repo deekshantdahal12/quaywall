@@ -346,7 +346,7 @@ def main() -> int:
         print(main.__doc__)
         return 2
     result = Store(Path(sys.argv[1])).verify(*sys.argv[2:])
-    print("OK: nobody changed this log by hand." if result["ok"] else "CHANGED:")
+    print("OK: no changes by hand were found." if result["ok"] else "CHANGED:")
     print(*result["problems"], f"{result['entries']} entries. Checkpoint: {result['checkpoint']}", sep="\n")
     return 0 if result["ok"] else 1
 

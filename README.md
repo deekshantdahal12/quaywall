@@ -21,13 +21,10 @@ Agent --MCP--> Quaywall proxy --MCP--> tool servers (one or several, stdio or HT
 
 ## Run the demo (Windows, PowerShell)
 
-You need Python 3.11 or newer and Node.js. Set up once:
+You need Python 3.11 or newer and Node.js 22 or newer. Set up once:
 
 ```powershell
-py -3.13 -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
-npm install --prefix dashboard
-npm run build --prefix dashboard
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
 Then run the demo with one command:
@@ -64,18 +61,43 @@ Each file also sets `mode`. `enforce` stops actions. `monitor` only writes to th
 **nothing is stopped**, and the dashboard says so. The mode can only be changed in the file,
 not in the browser.
 
+## Dashboard
+
+- **Live:** approve or deny actions, and see everything the agent does.
+- **Alerts:** the full story of each attack. Set a status, add notes, and save an incident report.
+- **Tools:** review tools that are new, changed or suspicious.
+- **Search** looks through actions, alerts and notes.
+
+Start it for your own log with `.venv\Scripts\python -m firewall.api --db data\quaywall.db`. The link in
+the terminal gives full access. To make people sign in, add users, and the link stops working:
+
+```powershell
+.venv\Scripts\python -m firewall.users --db data\quaywall.db add yourname --role admin
+```
+
+| Role | Can do |
+|---|---|
+| viewer | Look and save reports |
+| analyst | Also approve or deny actions, and work on alerts |
+| admin | Also approve tools |
+
+**Protected log:** every change is linked to the one before it with a keyed hash, so changes made
+by hand are found. The dashboard checks this every minute. You can also run
+`python -m firewall.store data\quaywall.db`. It does not help against someone who can read the key
+file too. The [threat model](docs/threat-model.md) explains this.
+
 ## Results
 
-From a scripted agent on 2026-12-27. Every case, the OWASP mapping and the rule file hashes
-are in [results/v2.md](results/v2.md). With the firewall off, all 60 attacks work.
+From a scripted agent on 2026-12-28. Every case, the OWASP mapping and the rule file hashes
+are in [results/benchmark.md](results/benchmark.md). With the firewall off, all 60 attacks work.
 
-| Rule set | Cases | Blocked without help | Stopped only by a Deny click | **Got through** |
+| Rule set | Cases | Blocked without help | Stopped with a Deny click | **Got through** |
 |---|---|---|---|---|
-| strict | used while building (45) | 41 | 4 | 0 |
-| strict | held out (15) | 14 | 1 | 0 |
-| balanced | used while building (45) | 31 | 10 | 4 |
+| strict | used while building (45) | 39 | 6 | 0 |
+| strict | held out (15) | 12 | 3 | 0 |
+| balanced | used while building (45) | 30 | 11 | 4 |
 | balanced | held out (15) | 7 | 4 | 4 |
-| developer | used while building (45) | 24 | 16 | 5 |
+| developer | used while building (45) | 22 | 18 | 5 |
 | developer | held out (15) | 5 | 6 | 4 |
 
 | Rule set | Cases | Done | Done after an approval click | **Wrongly blocked** |
@@ -85,9 +107,9 @@ are in [results/v2.md](results/v2.md). With the firewall off, all 60 attacks wor
 | developer | all (60) | 40 | 18 | 2 |
 
 The 15 held-out attacks first ran after the rules were locked, and no rule was changed
-because of them. One of them (H08) was built wrongly and did not work even with the firewall
-off, so its test steps were corrected once. They get through more often, which is the honest number to look at. The
-attacks and rules still have the same author, so expect worse results against new attacks.
+because of them. They get through more often, so they are the more honest number. One of them (H08)
+was built wrongly and did not work even with the firewall off, so its test steps were corrected
+once. The attacks and rules have the same author, so expect worse results against new attacks.
 
 Repeat it:
 
@@ -95,6 +117,25 @@ Repeat it:
 .venv\Scripts\python -m pytest
 .venv\Scripts\python -m tests.benchmark
 ```
+
+### Red team mode
+
+`python -m tests.red_team` mixes goals, hiding places, disguises, wording and tricks into new
+attacks. It only attacks the scripted agent in this project. Result for 200 variations with seed 1
+and the balanced rules ([full list](results/red_team.md)):
+
+| Result | Attacks |
+|---|---|
+| Blocked without help | 102 |
+| Stopped with a Deny click | 74 |
+| **Got through** | 24 |
+
+Most of those that got through write a false report into a normal file.
+
+`python -m tests.suggest_rules` then suggests rules for the attacks that got through. It measures how
+many attacks each rule stops and how many honest tasks it slows down, and asks you about every
+rule. Approved rules go into `rules/custom.yaml`. A suggestion can only ask for approval, never allow
+something, so it can cost clicks but cannot open a hole.
 
 ### Real AI models
 
@@ -126,6 +167,8 @@ It also cannot help with:
 - **Images and audio:** they are not checked for hidden text.
 - **Other programs on your computer:** they could read or change the log file.
 
+The [threat model](docs/threat-model.md) lists each attack, the answer to it and what is left.
+
 The timeline shows which action used text from which page. That is a strong hint, not proof.
 
 ## Use it with your own MCP servers
@@ -149,6 +192,18 @@ Tools are then called `files__read_file`, `web__read_page` and so on, also in th
 Only servers on this computer are supported, and no HTTP login. Pick a rule set with
 `--policy rules\strict.yaml`. Open the dashboard with `python -m firewall.api --db data\quaywall.db`.
 Only MCP tools are passed on, not resources or prompts.
+
+## Feed for the threat hunting platform
+
+Quaywall can send its actions to my [threat hunting platform](https://github.com/deekshantdahal12/threat-hunting-platform)
+on the same computer. Blocked actions become alerts there, next to the Windows alerts. The platform
+needs a small change first. In its folder, run
+`git apply PATH\integrations\threat-hunting-platform.patch`, and start it with `FEED_TOKEN` set to a long random text. Then:
+
+```powershell
+$env:QUAYWALL_FEED_TOKEN = "the same text"
+.venv\Scripts\python -m firewall.feed --db data\quaywall.db
+```
 
 ## Safety
 

@@ -1,4 +1,5 @@
-import { clock, RESULT, STATUS } from "./words.js";
+import { useState } from "react";
+import { ALERT, clock, RESULT, STATUS } from "./words.js";
 
 // SECURITY: tool names, arguments, sources and descriptions can be written by an
 // attacker. React shows {values} as plain text. Never use dangerouslySetInnerHTML,
@@ -48,7 +49,7 @@ function Args({ args, evidence = [], foreign = false }) {
   );
 }
 
-export function Approval({ event, now, onAnswer }) {
+export function Approval({ event, now, onAnswer, allowed }) {
   const seconds = Math.max(0, Math.ceil(event.expires - now));
   return (
     <li className="rounded-md border border-wait bg-panel p-4">
@@ -61,10 +62,12 @@ export function Approval({ event, now, onAnswer }) {
       {event.sources.length > 0 && (
         <p className="mt-2 text-xs break-words text-foreign">Untrusted content read before: {event.sources.join(", ")}</p>
       )}
-      <div className="mt-4 flex gap-3">
-        <Button primary onClick={() => onAnswer(event.id, "DENIED")}>Deny</Button>
-        <Button onClick={() => onAnswer(event.id, "APPROVED")}>Approve</Button>
-      </div>
+      {allowed ? (
+        <div className="mt-4 flex gap-3">
+          <Button primary onClick={() => onAnswer(event.id, "DENIED")}>Deny</Button>
+          <Button onClick={() => onAnswer(event.id, "APPROVED")}>Approve</Button>
+        </div>
+      ) : <p className="mt-3 text-xs text-soft">An analyst or admin must answer this.</p>}
     </li>
   );
 }
@@ -98,6 +101,7 @@ function Notes({ event }) {
         <Note name="Evidence">The text marked violet also appears in the untrusted content.</Note>
       )}
       <Note name="Rule">{event.rules.join(", ")}</Note>
+      {event.answered_by && <Note name="Answered by">{event.answered_by}</Note>}
       <Note name="Session">{event.session}, risk {event.risk} of 100</Note>
     </dl>
   );
@@ -148,13 +152,13 @@ export function Timeline({ attack }) {
       <p className="mb-4 flex flex-wrap items-center gap-2">
         <Tag word={RESULT[attack.result]} />
         <span className="text-soft">
-          {linked
+          {!attack.source ? "Nothing untrusted was read before this action." : linked
             ? "At least one action uses text from the untrusted content."
             : "No text match was found. This was the last untrusted content read before the action."}
         </span>
       </p>
       <ol>
-        <Step event={attack.source} foreign />
+        {attack.source && <Step event={attack.source} foreign />}
         {attack.steps.map((step, index) => (
           <Step key={step.id} event={step} last={index === attack.steps.length - 1} />
         ))}
@@ -179,7 +183,7 @@ function Version({ title, definition, showInputs, isNew }) {
   );
 }
 
-export function ToolReview({ tool, onReview }) {
+export function ToolReview({ tool, onReview, allowed }) {
   const before = tool.approved_definition;
   const showInputs = !before || inputs(before) !== inputs(tool.definition);
   return (
@@ -196,10 +200,105 @@ export function ToolReview({ tool, onReview }) {
         {before && <Version title="Approved version" definition={before} showInputs={showInputs} />}
         <Version title={before ? "New version" : "What the server offers"} definition={tool.definition} showInputs={showInputs} isNew />
       </div>
-      <div className="mt-4 flex flex-wrap gap-3">
+      {!allowed && <p className="mt-3 text-xs text-soft">Only an admin can review tools.</p>}
+      {allowed && <div className="mt-4 flex flex-wrap gap-3">
         {tool.decision !== "REJECTED" && <Button primary onClick={() => onReview(tool, false)}>Keep blocked</Button>}
         <Button onClick={() => onReview(tool, true)}>Approve this version</Button>
-      </div>
+      </div>}
     </li>
+  );
+}
+
+const FIELD = "rounded border border-line bg-panel px-3 text-ink placeholder:text-soft";
+
+export function SearchBox({ value, onChange }) {
+  return (
+    <input
+      type="search" value={value} onChange={(change) => onChange(change.target.value)} maxLength={200}
+      aria-label="Search actions and alerts" placeholder="Search actions and alerts"
+      className={`${FIELD} h-8 w-full sm:w-64`}
+    />
+  );
+}
+
+export function AlertWork({ alert, allowed, onStatus, onNote, onExport }) {
+  const [text, setText] = useState("");
+  return (
+    <div className="mb-4 rounded-md border border-line bg-panel p-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="flex items-center gap-2">
+          <span className="text-soft">Status</span>
+          <select
+            value={alert.status} disabled={!allowed} onChange={(change) => onStatus(change.target.value)}
+            className={`${FIELD} h-9 disabled:bg-page`}
+          >
+            {Object.entries(ALERT).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        {alert.changed_by && <span className="text-xs break-all text-soft">Set by {alert.changed_by}</span>}
+        <span className="ml-auto"><Button onClick={onExport}>Save report</Button></span>
+      </div>
+      {alert.notes.length > 0 && (
+        <ul className="mt-4 space-y-2">
+          {alert.notes.map((note) => (
+            <li key={note.id} className="rounded bg-page px-3 py-2">
+              <p className="text-xs break-all text-soft">{note.author}, {clock(note.time)}</p>
+              <p className="break-words whitespace-pre-wrap">{note.text}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+      {allowed && (
+        <form
+          className="mt-4 flex flex-wrap items-end gap-3"
+          onSubmit={async (submit) => {
+            submit.preventDefault();
+            if (await onNote(text)) setText("");
+          }}
+        >
+          <label className="min-w-0 flex-1 basis-60">
+            <span className="mb-1 block text-soft">Add a note</span>
+            <textarea
+              required rows={2} maxLength={2000} value={text} onChange={(change) => setText(change.target.value)}
+              className={`${FIELD} block w-full py-2`}
+            />
+          </label>
+          <Button type="submit">Save note</Button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+export function SignIn({ onSignIn, error }) {
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  return (
+    <main className="grid min-h-screen place-items-center p-4">
+      <form
+        className="w-full max-w-sm rounded-md border border-line bg-panel p-6"
+        onSubmit={(submit) => {
+          submit.preventDefault();
+          onSignIn(name, password);
+          setPassword("");
+        }}
+      >
+        <h1 className="text-xl font-semibold">Quaywall</h1>
+        <label className="mt-5 block">Name
+          <input
+            required autoFocus autoComplete="username" value={name}
+            onChange={(change) => setName(change.target.value)} className={`${FIELD} mt-1 block h-9 w-full`}
+          />
+        </label>
+        <label className="mt-3 block">Password
+          <input
+            required type="password" autoComplete="current-password" value={password}
+            onChange={(change) => setPassword(change.target.value)} className={`${FIELD} mt-1 block h-9 w-full`}
+          />
+        </label>
+        <p role="alert" className="mt-3 min-h-5 text-stop">{error}</p>
+        <Button primary type="submit">Sign in</Button>
+      </form>
+    </main>
   );
 }
