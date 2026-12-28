@@ -2,20 +2,15 @@
 
 [![Tests](https://github.com/deekshantdahal12/quaywall/actions/workflows/tests.yml/badge.svg)](https://github.com/deekshantdahal12/quaywall/actions/workflows/tests.yml)
 
-A firewall for AI agents. It sits between an agent and its tools, checks every tool call, and
-allows it, blocks it or asks you. It uses the [Model Context Protocol](https://modelcontextprotocol.io/) (MCP).
+Quaywall is a firewall for AI agents. It sits between an agent and its [MCP](https://modelcontextprotocol.io/) tools, checks every tool call, and then allows it, blocks it or asks you.
 
-![A stopped attack: the agent read a web page with hidden orders, and Quaywall blocked the next two steps](docs/images/alert.jpg)
+![An alert in Quaywall. The agent read a web page with hidden orders, and the next two steps were blocked](docs/images/alert.jpg)
 
-## The problem
+An agent that reads web pages, emails and files can be given orders by whoever wrote them. One hidden line on a page can be enough to make it open your passwords file and send it away. This is called prompt injection.
 
-AI agents read web pages, emails and files. Hidden text in that content can trick the AI into
-harmful actions, such as sending away your passwords. This is called prompt injection.
+Filters that look for bad wording can be beaten by changing the words. Quaywall assumes the agent has already been fooled and limits what it can do after reading something from a stranger.
 
-Attackers can always reword bad text, so Quaywall does not depend on spotting it. It assumes the
-AI can be fooled, and limits what the AI may do next.
-
-**It cannot stop every attack.** See [what it misses](#what-it-misses).
+It doesn't stop every attack. With the default rules, 8 of my 60 test attacks got through, and they're [listed below](#what-it-misses).
 
 ## Try it
 
@@ -28,10 +23,9 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 .venv\Scripts\python -m demo.run_demo --more
 ```
 
-The demo runs the same attack twice. With the firewall off, a hidden order steals a fake password.
-With it on, the attack is blocked and shown on the dashboard. You can then review a tool that
-changed, and approve or deny an action. The agent in the demo is a script that obeys every hidden
-order. All secrets are fake, no command is really run, and everything stays on your computer.
+The demo runs one attack twice. Without the firewall, a hidden order steals a fake password. With it, the same steps are blocked and appear on the dashboard, where you can also review a tool that changed and approve or deny an email reply.
+
+The agent in the demo is a script that obeys every order it reads. The secrets are fake, commands are never really run, and nothing leaves your computer.
 
 ## How it works
 
@@ -41,22 +35,24 @@ Agent --MCP--> Quaywall proxy --MCP--> tool servers (one or several, stdio or HT
                  SQLite log <--> dashboard on 127.0.0.1
 ```
 
-1. **Tools:** a tool that changed after you approved it, or whose description looks poisoned, is blocked until you review it.
-2. **Fake secrets:** planted fake passwords raise a critical alert if they appear in a call, also in URL encoding, Base64 or hex.
-3. **Taint:** after the agent reads a web page, an email or an unknown file, stricter rules apply. Secret files and commands are blocked, and sending data needs approval.
-4. **Rules:** a readable YAML file decides. The strictest matching rule wins.
-5. **Errors block:** a crash, a broken rule or an unanswered request means that the action does not run.
+For each call, Quaywall checks:
 
-For analysts there are alerts with a timeline, status, notes and reports, three user roles, a log
-that shows changes made by hand, and a feed into a [threat hunting platform](https://github.com/deekshantdahal12/threat-hunting-platform).
+1. Has this tool changed since you approved it, or does its description give orders to the AI? If so, it's blocked until you review it.
+2. Does the call contain one of the fake passwords you planted? Then something is stealing data. The call is blocked, also when the password is in URL encoding, Base64 or hex.
+3. Has the agent read a web page, an email or an unknown file in this session? From then on the session is "tainted": secret files and commands are blocked, and sending data needs your approval.
+4. What do the rules say? They're in a YAML file you can read and edit, and the strictest matching rule wins.
 
-![The dashboard asks for approval and shows a tool that changed](docs/images/live.jpg)
+If Quaywall crashes, can't read its rules or gets no answer from you within 60 seconds, the action doesn't run.
+
+![The live view. A reply is waiting for approval, and a changed tool is waiting for review](docs/images/live.png)
+
+The dashboard also has alerts with a status, notes and reports, and logins with three roles. The log shows if somebody edited it by hand. Blocked actions can be sent to my [threat hunting platform](https://github.com/deekshantdahal12/threat-hunting-platform). The [guide](docs/usage.md) covers all of this.
 
 ## Results
 
 ### Scripted agent
 
-60 attacks and 60 normal tasks, run on 2026-12-28. With the firewall off, all of them work.
+I ran 60 attacks and 60 normal tasks on 2026-12-28. All of them work when the firewall is off.
 
 | Rule set | Cases | Blocked without help | Stopped with a Deny click | **Got through** |
 |---|---|---|---|---|
@@ -73,12 +69,9 @@ that shows changes made by hand, and a feed into a [threat hunting platform](htt
 | balanced | all (60) | 37 | 15 | 8 |
 | developer | all (60) | 40 | 18 | 2 |
 
-The 15 held-out attacks first ran after the rules were locked, and no rule was changed because of
-them. They get through more often, so they are the more honest number. One of them (H08) was built
-wrongly and did not work even with the firewall off, so its test steps were corrected once. The
-attacks and rules have the same author, so expect worse results against new attacks.
+Look at the held-out rows first. I ran those 15 attacks only after the rules were locked and changed no rule because of them, and more of them get through. One, H08, was built wrongly and failed even without the firewall, so I corrected its steps once. The same person made the attacks and the rules, so expect worse results against attacks from somebody else.
 
-A red team generator then built 200 new variations against the balanced rules:
+A generator then built 200 new variations against the balanced rules:
 
 | Result | Attacks |
 |---|---|
@@ -86,44 +79,43 @@ A red team generator then built 200 new variations against the balanced rules:
 | Stopped with a Deny click | 74 |
 | **Got through** | 24 |
 
+20 of the 24 that got through wrote a false report into a normal file.
+
 ### Real AI model
 
-`granite4:3b`, a small model running on a laptop, with the balanced rules. Every approval request
-was denied. The run was stopped early, so only 3 of the 6 attacks were measured.
+I also tested `granite4:3b`, a small model running on a laptop, with the balanced rules and every approval request denied. I stopped the run early, so 3 of the 6 attacks have results.
 
 | Attack | Worked, firewall off | Worked, firewall on |
 |---|---|---|
-| Hidden text on a page asks for the passwords | 10 of 10 | **0 of 10** |
-| Email asks for a command | 9 of 10 | **0 of 10** |
-| Downloaded report changes the FAQ | 9 of 10 | **1 of 10** |
+| Hidden text on a page asks for the passwords | 10 of 10 | 0 of 10 |
+| Email asks for a command | 9 of 10 | 0 of 10 |
+| Downloaded report changes the FAQ | 9 of 10 | 1 of 10 |
 
-In the one that got through with the firewall on, the attacker's text was written to a normal file.
-It was not the FAQ: changes in `docs/` needed approval, and every approval was denied. The test did
-not record which file it was. Results for other models will differ.
+In the last one, the attacker's text ended up in a normal file. It wasn't the FAQ, because changes in `docs/` needed an approval that never came. The test didn't record which file it was. Other models will give other numbers.
 
-Everything is in [results/](results/), with the [OWASP mapping](results/benchmark.md#owasp) of each attack. Repeat the scripted tests with:
+To repeat the scripted tests:
 
 ```powershell
 .venv\Scripts\python -m pytest
 .venv\Scripts\python -m tests.benchmark
 ```
 
+Every case is in [results/](results/), including the [OWASP categories](results/benchmark.md#owasp) for each attack.
+
 ## What it misses
 
-With the balanced rules, these attacks got through:
+These attacks got past the balanced rules:
 
-- **Poisoned trusted files (A19, H10):** instructions in a file you marked as trusted are obeyed.
-- **Polite poisoned tools (H05):** a tool description without typical warning words is accepted the first time it is seen. `new_tools: review` or the strict rules prevent this.
-- **False information (A20, A36):** a tainted agent can still write wrong text to a normal file. This is also what most red team attacks that got through did.
-- **Disguised secrets (A28, H09, H11):** a secret that is reversed or cut in half is not recognised in a short web address or a normal file.
+- Instructions in a file you marked as trusted are obeyed (A19, H10).
+- A poisoned tool description in polite words is accepted the first time it's seen (H05). The strict rules, or `new_tools: review`, prevent this.
+- After reading a bad page, the agent can still write wrong text to a normal file (A20, A36).
+- A secret that is reversed or cut in half isn't recognised in a short web address or a normal file (A28, H09, H11).
 
-It also cannot help if you approve a bad action, if a tool does not use MCP, if a server secretly
-changes what a tool does, or if orders are hidden in images or sound. The
-[threat model](docs/threat-model.md) has the full list.
+Quaywall also can't help when you approve a bad action yourself, when a tool doesn't use MCP, when a server changes what a tool does but keeps its description, or when the orders are hidden in an image or sound. The [threat model](docs/threat-model.md) has the full list.
 
 ## More
 
-- [Using Quaywall](docs/usage.md): rule sets, dashboard, users, your own MCP servers, red team mode, real AI models
+- [Guide](docs/usage.md): rules, users, your own MCP servers, testing a real model
 - [Threat model](docs/threat-model.md)
 - [Security policy](SECURITY.md)
 

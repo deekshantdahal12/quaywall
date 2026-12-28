@@ -14,13 +14,35 @@ not in the browser.
 
 ## Dashboard
 
-- **Live:** approve or deny actions, and see everything the agent does.
-- **Alerts:** the full story of each attack. Set a status, add notes, and save an incident report.
-- **Tools:** review tools that are new, changed or suspicious.
-- **Search** looks through actions, alerts and notes.
+Start it for your own log:
 
-Start it for your own log with `.venv\Scripts\python -m firewall.api --db data\quaywall.db`. The link in
-the terminal gives full access. To make people sign in, add users, and the link stops working:
+```powershell
+.venv\Scripts\python -m firewall.api --db data\quaywall.db
+```
+
+### Live
+
+Approve or deny waiting actions, and follow everything the agent does.
+
+![The live view with one waiting action, the activity list and a tool to review](images/live.png)
+
+### Alerts
+
+Each alert shows what the agent read, what it tried next and which rule decided. You can set a status, add notes and save an incident report.
+
+![Two alerts. The open one shows a tool that was blocked because it changed after approval](images/alerts.png)
+
+### Tools
+
+New, changed or suspicious tools wait here. For a changed tool you see the approved and the new description next to each other.
+
+![A changed tool with both descriptions, above the list of approved tools](images/tools.png)
+
+The search box looks through actions, alerts and notes.
+
+### Users
+
+The link in the terminal gives full access. Once you add the first user, the link stops working and everyone has to sign in:
 
 ```powershell
 .venv\Scripts\python -m firewall.users --db data\quaywall.db add yourname --role admin
@@ -32,10 +54,15 @@ the terminal gives full access. To make people sign in, add users, and the link 
 | analyst | Also approve or deny actions, and work on alerts |
 | admin | Also approve tools |
 
-**Protected log:** every change is linked to the one before it with a keyed hash, so changes made
-by hand are found. The dashboard checks this every minute. You can also run
-`python -m firewall.store data\quaywall.db`. It does not help against someone who can read the key
-file too. The [threat model](threat-model.md) explains this.
+### Log check
+
+Every log entry is linked to the one before it with a keyed hash, so a change made by hand breaks the chain. The dashboard checks the chain once a minute, so the number of entries it shows can be behind the activity list. To check it in the terminal:
+
+```powershell
+.venv\Scripts\python -m firewall.store data\quaywall.db
+```
+
+Someone who can also read the key file can write a valid false log. The [threat model](threat-model.md) covers this.
 
 ## Use it with your own MCP servers
 
@@ -73,17 +100,21 @@ $env:QUAYWALL_FEED_TOKEN = "the same text"
 
 ## Red team mode and rule suggestions
 
-`python -m tests.red_team` mixes goals, hiding places, disguises, wording and tricks into new
-attacks. It only attacks the scripted agent in this project. Another `--seed` gives other attacks.
+```powershell
+.venv\Scripts\python -m tests.red_team
+```
 
-`python -m tests.suggest_rules` suggests rules for the attacks that got through. It measures how many
-attacks each rule stops and how many honest tasks it slows down, and asks you about every rule.
-Approved rules go into `rules/custom.yaml`. A suggestion can only ask for approval, never allow
-something, so it can cost clicks but cannot open a hole.
+This combines goals, hiding places, disguises and wording into new attacks, and runs them against the scripted agent in this project. Use another `--seed` to get other attacks.
+
+```powershell
+.venv\Scripts\python -m tests.suggest_rules
+```
+
+This suggests rules for the attacks that got through. For each one it shows how many attacks it stops and how many normal tasks it slows down, and then asks you. Rules you approve go into `rules/custom.yaml`. A suggested rule can only ask for approval. It can cost you clicks, but it can't allow something that was blocked before.
 
 ## Test a real AI model
 
-Any OpenAI-compatible server on your computer works, such as Ollama or LM Studio. The tools stay fake.
+Any OpenAI-compatible server on your computer works, such as Ollama or LM Studio. The model only gets the fake demo tools. Its name and the number of runs are saved in `results/`.
 
 ```powershell
 $env:QUAYWALL_MODEL_URL = "http://127.0.0.1:11434/v1"

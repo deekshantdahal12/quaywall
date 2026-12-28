@@ -1,6 +1,6 @@
 # Threat model
 
-What Quaywall protects, who it protects against, and where it fails.
+This page lists what Quaywall protects, which attacks it answers, and what is left over after each answer.
 
 ## What we protect
 
@@ -20,7 +20,7 @@ What Quaywall protects, who it protects against, and where it fails.
 | Dashboard users | As far as their role allows | The server checks the role for every request |
 | Your Windows account | Yes | Anyone who controls it controls Quaywall |
 
-The line that matters runs between the agent and its tools. Quaywall stands on that line.
+Quaywall checks calls at one place: between the agent and its tools.
 
 ## Attacks and answers
 
@@ -53,4 +53,4 @@ The line that matters runs between the agent and its tools. Quaywall stands on t
 - Use `rules/strict.yaml` if the agent runs without you, or can reach real secrets.
 - Create users as soon as more than one person uses the computer. Until then, the link in the terminal gives full access.
 - Set `QUAYWALL_LOG_KEY_FILE` to a place that other people and programs cannot read.
-- Never run in monitor mode and expect protection. It only writes a log.
+- Use `mode: enforce`. Monitor mode writes a log and stops nothing.
