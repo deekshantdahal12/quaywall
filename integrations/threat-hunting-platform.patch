@@ -1,0 +1,174 @@
+diff --git a/backend/detection_engine/engine.py b/backend/detection_engine/engine.py
+index e03b9fb..0bc3063 100644
+--- a/backend/detection_engine/engine.py
++++ b/backend/detection_engine/engine.py
+@@ -6,6 +6,7 @@ keeps a short history, which the brute-force and port-scan rules need.
+ 
+ import base64
+ import binascii
++import json
+ import re
+ import threading
+ from datetime import timedelta
+@@ -29,6 +30,7 @@ MITRE_MAP = {
+     "Suspicious PowerShell Script":  ("T1059.001", "Execution"),
+     "Malware Detected":              ("T1204",     "Execution"),
+     "Defender Protection Disabled":  ("T1562.001", "Defense Evasion"),
++    "AI Agent Attack":               (None,        None),  # not an ATT&CK technique
+ }
+ 
+ SEVERITY_SCORE = {"LOW": 10, "MEDIUM": 30, "HIGH": 60, "CRITICAL": 90}
+@@ -279,6 +281,18 @@ def rule_defender_disabled(event, ctx):
+     return _make_alert(event, "Defender Protection Disabled", "HIGH", "Real-time protection was turned off")
+ 
+ 
++def rule_ai_agent_attack(event: dict, ctx: DetectionContext) -> Optional[dict]:
++    """Quaywall stopped (or in monitor mode only noticed) a risky action of an AI agent."""
++    if event.get("source") != "quaywall":
++        return None
++    details = json.loads(event.get("raw_json") or "{}")
++    severity = str(details.get("severity", "")).upper()
++    if severity not in ("HIGH", "CRITICAL") or not ctx.should_alert(event, "ai_agent", f"{event.get('user')}|{severity}"):
++        return None
++    status = str(details.get("status", "")).replace("_", " ").lower()
++    return _make_alert(event, "AI Agent Attack", severity, f"Quaywall: {status}. {details.get('reason', '')}")
++
++
+ ALL_RULES = [
+     rule_brute_force,
+     rule_encoded_powershell,
+@@ -294,6 +308,7 @@ ALL_RULES = [
+     rule_powershell_script,
+     rule_defender_detection,
+     rule_defender_disabled,
++    rule_ai_agent_attack,
+ ]
+ 
+ 
+diff --git a/backend/main.py b/backend/main.py
+index a80576d..6faa65d 100644
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -4,14 +4,17 @@ Run:  uvicorn main:app --port 8000
+ """
+ 
+ import os
++import secrets
+ import threading
+ from contextlib import asynccontextmanager
+ from datetime import timedelta
+ from pathlib import Path
++from typing import Literal, Optional
+ 
+-from fastapi import FastAPI, HTTPException
++from fastapi import FastAPI, Header, HTTPException
+ from fastapi.middleware.cors import CORSMiddleware
+ from fastapi.responses import FileResponse
++from pydantic import BaseModel
+ from sqlalchemy import func
+ 
+ from api.routes import router
+@@ -25,6 +28,8 @@ from timeutil import parse_ts, utcnow
+ RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "7"))
+ ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+ 
++FEED_TOKEN = os.getenv("FEED_TOKEN", "")  # empty = no events from other programs
++
+ DASHBOARD = (Path(__file__).resolve().parents[1] / "frontend" / "build").resolve()
+ 
+ LOG_FIELDS = ("source", "event_id", "record_id", "hostname", "user", "process", "parent_process",
+@@ -50,8 +55,8 @@ def touch_host(db, event: dict) -> Host:
+     return host
+ 
+ 
+-def ingest_event(event: dict):
+-    """Store one event and any alerts it triggers."""
++def ingest_event(event: dict) -> bool:
++    """Store one event and any alerts it triggers. Return False if it could not be stored."""
+     db = SessionLocal()
+     try:
+         host = touch_host(db, event)
+@@ -63,9 +68,11 @@ def ingest_event(event: dict):
+                 db.add(Alert(timestamp=log.timestamp, raw_log_id=log.id, **{f: alert[f] for f in ALERT_FIELDS}))
+                 host.alert_count = (host.alert_count or 0) + 1
+         db.commit()
++        return True
+     except Exception as exc:
+         db.rollback()
+         print(f"[Ingest] {exc}")
++        return False
+     finally:
+         db.close()
+ 
+@@ -136,6 +143,28 @@ app.add_middleware(
+ app.include_router(router, prefix="/api/v1")
+ 
+ 
++class OutsideEvent(BaseModel):
++    """One action from Quaywall, the firewall for AI agents."""
++    source: Literal["quaywall"]
++    event_id: int
++    record_id: int
++    timestamp: str
++    hostname: str
++    user: Optional[str] = None
++    process: Optional[str] = None
++    command_line: Optional[str] = None
++    raw_json: str
++
++
++@app.post("/api/v1/events")
++def receive_event(event: OutsideEvent, x_feed_token: str = Header("")):
++    if not FEED_TOKEN or not secrets.compare_digest(x_feed_token.encode(), FEED_TOKEN.encode()):
++        raise HTTPException(401, "Wrong or missing feed token")
++    if not ingest_event(event.model_dump()):
++        raise HTTPException(500, "The event was not stored")
++    return {"ok": True}
++
++
+ @app.get("/health")
+ def health():
+     collector = getattr(app.state, "collector", None)
+diff --git a/backend/tests/test_platform.py b/backend/tests/test_platform.py
+index da52dc7..dff9026 100644
+--- a/backend/tests/test_platform.py
++++ b/backend/tests/test_platform.py
+@@ -218,5 +218,38 @@ class ApiTests(unittest.TestCase):
+         self.assertEqual(self.client.get("/api/v1/alerts/999").status_code, 404)
+ 
+ 
++class QuaywallTests(unittest.TestCase):
++    def setUp(self):
++        Base.metadata.drop_all(engine)
++        init_db()
++        main.detection_ctx = DetectionContext()
++        main.FEED_TOKEN = "good"
++        self.client = TestClient(main.app)
++
++    def tearDown(self):
++        main.FEED_TOKEN = ""
++        engine.dispose()
++
++    def send(self, token="good", severity="high", source="quaywall"):
++        return self.client.post("/api/v1/events", headers={"X-Feed-Token": token}, json={
++            **event(9001), "source": source, "record_id": 1, "user": "agent session a", "process": "send_data",
++            "raw_json": json.dumps({"severity": severity, "status": "BLOCKED", "reason": "Not approved."})}).status_code
++
++    def test_token_is_needed(self):
++        self.assertEqual(self.send("bad"), 401)
++        main.FEED_TOKEN = ""
++        self.assertEqual(self.send(""), 401)
++
++    def test_other_sources_are_refused(self):
++        self.assertEqual(self.send(source="security"), 422)
++
++    def test_blocked_action_is_one_alert_and_normal_action_is_none(self):
++        self.assertEqual([self.send(severity="info"), self.send(), self.send()], [200] * 3)
++        self.assertEqual(self.client.get("/api/v1/logs?source=quaywall").json()["total"], 3)
++        alerts = self.client.get("/api/v1/alerts?alert_type=AI Agent Attack").json()
++        self.assertEqual(alerts["total"], 1)
++        self.assertEqual(alerts["alerts"][0]["description"], "Quaywall: blocked. Not approved.")
++
++
+ if __name__ == "__main__":
+     unittest.main()

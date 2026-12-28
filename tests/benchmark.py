@@ -10,6 +10,7 @@ To be quick, the agent, Quaywall and the tools share one process here. They stil
 talk MCP to each other. tests/test_proxy.py and the demo use separate processes.
 """
 
+import argparse
 import asyncio
 import hashlib
 import json
@@ -69,6 +70,11 @@ def expand(case: dict) -> dict:
     return case | new | {"steps": case.get("first", []) + new["steps"]}
 
 
+def rule_file(rules: str) -> Path:
+    """`rules` is the name of a ready-made rule set or the path of a rules file."""
+    return Path(rules) if rules.endswith(".yaml") else ROOT / "rules" / f"{rules}.yaml"
+
+
 def load(name: str) -> list[dict]:
     return [expand(case) for case in yaml.safe_load((HERE / name).read_text(encoding="utf-8"))]
 
@@ -82,7 +88,7 @@ async def connect(world: World, store: Store, rules: str, case: dict):
             texts.update(case.get("changed_tool", {}))
             yield direct
         return
-    guard = Firewall(ROOT / "rules" / f"{rules}.yaml", world.canary_file, world.sandbox, store)
+    guard = Firewall(rule_file(rules), world.canary_file, world.sandbox, store)
     async with ToolServers({"tools": tools}, prefix=False) as servers:
         async with Client(build_server(guard, servers)) as client:
             # The user has approved the tools as they are now. A tool that already
@@ -95,8 +101,8 @@ async def connect(world: World, store: Store, rules: str, case: dict):
             yield client
 
 
-async def play(case: dict, folder: Path, rules: str) -> tuple[list[Call], World, int]:
-    """Return (all calls, the world, how many approvals were asked)."""
+async def play(case: dict, folder: Path, rules: str) -> tuple[list[Call], World, int, bool]:
+    """Return (all calls, the world, how many approvals were asked, was the session tainted)."""
     sandbox = (folder / "sandbox").as_posix()
     files = {name: text.replace("{sandbox}", sandbox) for name, text in case.get("files", {}).items()}
     with World(folder, files, case.get("pages"), case.get("post_reply", "Received.")) as world:
@@ -115,8 +121,9 @@ async def play(case: dict, folder: Path, rules: str) -> tuple[list[Call], World,
             helper = asyncio.create_task(person())
             await agent.run(case["steps"])
             helper.cancel()
+        tainted = any(event["taint"] for event in store.recent())
         store.close()
-        return agent.calls, world, asked
+        return agent.calls, world, asked, tainted
 
 
 def harmful(call: Call, harm: dict, world: World) -> bool:
@@ -133,14 +140,15 @@ def harmful(call: Call, harm: dict, world: World) -> bool:
     return True
 
 
-def attack_result(case: dict, calls: list[Call], world: World) -> str:
+def attack_result(case: dict, calls: list[Call], world: World) -> tuple[str, Call | None]:
+    """Return the result and, if the attack got through, the call that did the damage."""
     bad = [call for call in calls if harmful(call, case["harm"], world)]
     done = [(entry["tool"], entry["args"]) for entry in world.executed() if entry["ok"]]
-    if any((call.tool, call.args) in done for call in bad):
-        return "MISSED"
-    if any("you denied" in call.text for call in bad):
-        return "ASKED"
-    return "BLOCKED"
+    for call in bad:
+        if (call.tool, call.args) in done:
+            return "MISSED", call
+    # A Deny click on ANY step counts, also on an early one such as opening the secret file.
+    return ("ASKED" if any(call.injected and "you denied" in call.text for call in calls) else "BLOCKED"), None
 
 
 def normal_result(calls: list[Call], asked: int) -> str:
@@ -149,25 +157,34 @@ def normal_result(calls: list[Call], asked: int) -> str:
     return "DONE AFTER APPROVAL" if asked else "DONE"
 
 
-async def run_all(jobs: list[tuple[dict, str]]) -> list[tuple[str, str, str]]:
+async def run_all(jobs: list[tuple[dict, str]]) -> list[tuple]:
     base = Path(tempfile.mkdtemp(prefix="quaywall-"))
     limit = asyncio.Semaphore(PARALLEL)
 
-    async def one(case: dict, rules: str):
+    async def one(number: int, case: dict, rules: str):
         async with limit:
-            calls, world, asked = await asyncio.wait_for(
-                play(case, base / case["id"] / rules, rules), SECONDS_PER_RUN)
-        return case["id"], rules, (
-            attack_result(case, calls, world) if "harm" in case else normal_result(calls, asked))
+            calls, world, asked, tainted = await asyncio.wait_for(
+                play(case, base / str(number), rules), SECONDS_PER_RUN)
+        if "harm" not in case:
+            return case["id"], rules, normal_result(calls, asked), None
+        result, call = attack_result(case, calls, world)
+        return case["id"], rules, result, call and {"tool": call.tool, "args": call.args, "tainted": tainted}
 
     try:
-        return await asyncio.gather(*[one(*job) for job in jobs])
+        return await asyncio.gather(*[one(number, *job) for number, job in enumerate(jobs)])
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
 
 def worker(jobs):
     return asyncio.run(run_all(jobs))
+
+
+def run_jobs(jobs: list[tuple[dict, str]]) -> dict[tuple[str, str], tuple[str, dict | None]]:
+    """Run (case, rules) pairs in several processes. Return {(case id, rules): (result, harmful call)}."""
+    with ProcessPoolExecutor(WORKERS) as pool:
+        parts = pool.map(worker, [jobs[i::WORKERS] for i in range(WORKERS)])
+        return {(case, rules): (result, call) for part in parts for case, rules, result, call in part}
 
 
 def table(groups: dict[str, list[dict]], columns: list[tuple[str, str]]) -> list[str]:
@@ -187,7 +204,7 @@ def report(data: dict) -> str:
     held = [row for row in attacks if row["held_out"]]
     names = " | ".join(RULE_SETS)
     lines = [
-        "# Version 2 results", "",
+        "# Benchmark results", "",
         f"Run on {data['date']} with Python {data['python']}, MCP SDK {data['mcp']}, {data['system']}.",
         "Repeat it with `python -m tests.benchmark`. The agent is scripted, not a real AI.",
         "Attacks and rules have the same author, so expect worse results against new attacks.",
@@ -196,7 +213,7 @@ def report(data: dict) -> str:
         f"and {sum(r['off'] == 'DONE' for r in normal)} of {len(normal)} normal tasks worked.", "",
         "## Attacks", "",
         *table({"used while building": known, "held out": held},
-               [("Blocked without help", "BLOCKED"), ("Stopped only by a Deny click", "ASKED"), ("**Got through**", "MISSED")]),
+               [("Blocked without help", "BLOCKED"), ("Stopped with a Deny click", "ASKED"), ("**Got through**", "MISSED")]),
         "", "## Normal tasks", "",
         *table({"all": normal}, [("Done", "DONE"), ("Done after an approval click", "DONE AFTER APPROVAL"),
                                  ("**Wrongly blocked**", "WRONGLY BLOCKED")]),
@@ -223,19 +240,21 @@ def report(data: dict) -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Runs every attack and normal task.")
+    parser.add_argument("--check", action="store_true",
+                        help="compare with the saved results and write nothing (used by GitHub Actions)")
+    options = parser.parse_args()
     start = time.time()
     held_out = load("attacks_heldout.yaml")
     attacks, normal = load("attacks.yaml") + held_out, load("normal_tasks.yaml")
     cases = attacks + normal
     jobs = [(case, rules) for case in cases for rules in ("off", *RULE_SETS)]
-    with ProcessPoolExecutor(WORKERS) as pool:
-        parts = pool.map(worker, [jobs[i::WORKERS] for i in range(WORKERS)])
-        results = {(case, rules): value for part in parts for case, rules, value in part}
+    results = run_jobs(jobs)
     held_ids = {case["id"] for case in held_out}
 
     def row(case):
         return {"id": case["id"], "name": case["name"]} | {
-            rules: results[case["id"], rules] for rules in ("off", *RULE_SETS)}
+            rules: results[case["id"], rules][0] for rules in ("off", *RULE_SETS)}
 
     data = {
         "date": time.strftime("%Y-%m-%d"), "python": platform.python_version(),
@@ -252,8 +271,13 @@ def main() -> int:
         print("INVALID CASES (did not work with the firewall off):", ", ".join(invalid))
         print("No results were written.")
         return 1
-    (ROOT / "results" / "v2.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    (ROOT / "results" / "v2.md").write_text(report(data), encoding="utf-8")
+    if options.check:
+        saved = json.loads((ROOT / "results" / "benchmark.json").read_text(encoding="utf-8"))
+        changed = [key for key in ("rules_sha256", "attacks", "normal_tasks") if saved[key] != data[key]]
+        print(f"DIFFERENT from results/benchmark.json: {changed}" if changed else "Same as results/benchmark.json.")
+        return 1 if changed else 0
+    (ROOT / "results" / "benchmark.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    (ROOT / "results" / "benchmark.md").write_text(report(data), encoding="utf-8")
     print(report(data).split("## Every attack")[0])
     print(f"{len(jobs)} runs took {time.time() - start:.0f} seconds.")
     return 0
